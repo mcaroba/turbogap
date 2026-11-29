@@ -1577,7 +1577,7 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
-         write (*, '(A)') '  vdw_alpha0_ref                       [real list, bohr^3]'
+         write (*, '(A)') '  vdw_alpha0_ref                       [real list, A^3]'
          write (*, '(A)') '      Free-atom static polarizability of each species, one value per entry'
          write (*, '(A)') '      in species. Together with vdw_c6_ref and vdw_r0_ref these are the'
          write (*, '(A)') '      reference data the Hirshfeld rescaling starts from.'
@@ -1598,7 +1598,7 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
-         write (*, '(A)') '  vdw_c6_ref                           [real list, Ha bohr^6]'
+         write (*, '(A)') '  vdw_c6_ref                           [real list, eV A^6]'
          write (*, '(A)') '      Free-atom C6 coefficient of each species, one value per entry in'
          write (*, '(A)') '      species.'
          write (*, '(A)') '      -> needs vdw_type; see vdw_alpha0_ref, vdw_r0_ref'
@@ -1694,6 +1694,55 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_a                             [real, default 6.0]'
+         write (*, '(A)') '      Steepness of the Fermi damping of the dipole coupling in MBD-NL. 6'
+         write (*, '(A)') '      is libMBD''s value.'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_beta'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_beta                          [real, default 0.81]'
+         write (*, '(A)') '      Range of the Fermi damping in MBD-NL, as a fraction of the sum of'
+         write (*, '(A)') '      the two van der Waals radii. Fitted per functional: 0.81 for PBE,'
+         write (*, '(A)') '      0.83 for PBE0 and HSE (libMBD).'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_a'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_buffer                        [real, default 1.5, A]'
+         write (*, '(A)') '      Width of the switch at the edge of each MBD-NL cluster: a member''s'
+         write (*, '(A)') '      coupling goes smoothly to zero from vdw_nl_rcut - vdw_nl_buffer to'
+         write (*, '(A)') '      vdw_nl_rcut.'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_rcut'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_buffer_2b                     [real, default 2.0, A]'
+         write (*, '(A)') '      Width of the switch that ends the MBD-NL pairwise tail at'
+         write (*, '(A)') '      vdw_nl_rcut_2b.'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_rcut_2b'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_rcut                          [real, default 7.0, A]'
+         write (*, '(A)') '      Radius of the cluster each atom''s MBD-NL energy is taken from.'
+         write (*, '(A)') '      Against exact periodic MBD-NL on amorphous Ge2Sb2Te5, 7 A with the'
+         write (*, '(A)') '      pairwise tail gives forces within 2 meV/A and pressure within 2 MPa;'
+         write (*, '(A)') '      the energy is low by a near-constant 2.6 meV/atom (6 A: 5.8, 8 A:'
+         write (*, '(A)') '      0.9, 10 A: 0.5). Cost grows as the cube of the atoms within it: 7200'
+         write (*, '(A)') '      atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8'
+         write (*, '(A)') '      and 10 A.'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_buffer, vdw_nl_rcut_2b'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_rcut_2b                       [real, default 20.0, A]'
+         write (*, '(A)') '      Range of the second-order pairwise tail that MBD-NL adds for the'
+         write (*, '(A)') '      coupling beyond the clusters. Sets the neighbour-list cutoff.'
+         write (*, '(A)') '      -> needs vdw_type; see vdw_nl_buffer_2b, vdw_nl_rcut'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
          write (*, '(A)') '  vdw_omega_ref                        [real, default 1.3, Ha]'
          write (*, '(A)') '      Reference characteristic excitation frequency of the oscillator'
          write (*, '(A)') '      model.'
@@ -1708,7 +1757,7 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
-         write (*, '(A)') '  vdw_r0_ref                           [real list, bohr]'
+         write (*, '(A)') '  vdw_r0_ref                           [real list, A]'
          write (*, '(A)') '      Free-atom van der Waals radius of each species, one value per entry'
          write (*, '(A)') '      in species.'
          write (*, '(A)') '      -> needs vdw_type; see vdw_c6_ref, vdw_alpha0_ref'
@@ -1752,9 +1801,12 @@ contains
       if (every .or. .not. gap_only) then
          write (*, '(A)') '  vdw_type                             [string, default none]'
          write (*, '(A)') '      Which dispersion correction to add: "none", "ts" for'
-         write (*, '(A)') '      Tkatchenko-Scheffler, "mbd" for many-body dispersion, or "ts+mbd"'
-         write (*, '(A)') '      for both. Any other value aborts the run. The correction needs'
-         write (*, '(A)') '      Hirshfeld volumes, so the GAP has to provide them.'
+         write (*, '(A)') '      Tkatchenko-Scheffler, "mbd" for many-body dispersion, "ts+mbd" for'
+         write (*, '(A)') '      both, or "mbd-nl" for MBD-NL (Hermann and Tkatchenko, PRL 124,'
+         write (*, '(A)') '      146401). Any other value aborts the run. ts and mbd need Hirshfeld'
+         write (*, '(A)') '      volumes, so the GAP has to provide them; mbd-nl needs the'
+         write (*, '(A)') '      "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio" local properties, with'
+         write (*, '(A)') '      vdw_alpha0_ref and vdw_c6_ref as the free-atom values they scale.'
          write (*, '(A)') ''
       end if
 
@@ -2926,9 +2978,11 @@ contains
          write (*, '(A)') '  local_property_labels                [type(local_property_soap_turbo) list]'
          write (*, '(A)') '      What each local property is, one name per property. The names are'
          write (*, '(A)') '      meaningful, not decorative: "hirshfeld_v" is what the van der Waals'
-         write (*, '(A)') '      correction looks for, and "core_electron_be" is what the XPS'
-         write (*, '(A)') '      spectrum is built from. Naming either one switches on the machinery'
-         write (*, '(A)') '      that consumes it and records which slot it occupies.'
+         write (*, '(A)') '      correction looks for, "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio"'
+         write (*, '(A)') '      what MBD-NL looks for (the VV static polarizability and C6 over the'
+         write (*, '(A)') '      free atom''s), and "core_electron_be" is what the XPS spectrum is'
+         write (*, '(A)') '      built from. Naming either one switches on the machinery that'
+         write (*, '(A)') '      consumes it and records which slot it occupies.'
          write (*, '(A)') '      -> needs n_local_properties; sets n_local_properties; sets'
          write (*, '(A)') '         has_vdw; sets vdw_index; sets has_core_electron_be; sets'
          write (*, '(A)') '         core_electron_be_index; see local_property_qs,'

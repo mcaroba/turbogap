@@ -23,7 +23,9 @@ module turbogap_vdw
    use types
    use vdw
    use misc
-   use turbogap_comm, only: comm_t, comm_bcast
+   use turbogap_comm, only: comm_t, comm_bcast, comm_sum_all
+   use mbd_nl, only: mbd_nl_energies_and_forces, mbd_nl_tail, mbd_nl_lp_forces
+   use error, only: turbogap_abort
    use turbogap_structure, only: state_t
    use turbogap_results, only: results_t
    use turbogap_loop, only: loop_t
@@ -37,6 +39,7 @@ module turbogap_vdw
    private
    public :: vdw_state
    public :: compute_vdw
+   public :: compute_mbd_nl
    public :: vdw_read_ts_scaling
    public :: vdw_write_ts_scaling
 
@@ -706,6 +709,95 @@ contains
       end if
 
    end subroutine compute_vdw
+
+!  vdw_type = "mbd-nl": the local MBD-NL energy of this rank's centres (src/mbd_nl.f90) and its pairwise tail, from
+!  the alpha_0 and C6 ratio models, and with forces also the terms through the ratios' position derivatives, which
+!  need dE/da and dE/dc summed over every rank's clusters first. Partial sums go to the vdw this_ arrays, which
+!  domain_complete_contributions completes.
+   subroutine compute_mbd_nl(params, valid_mbd_nl, lp_index, n_sites, n_neigh, neighbors_list, neighbor_species, &
+                             rjs, xyz, local_properties, local_properties_cart_der, i_beg, i_end, j_beg, j_end, comm, &
+                             this_energies_vdw, this_forces_vdw, this_virial_vdw, this_local_virial_vdw_diag, time)
+      type(input_parameters), intent(in) :: params
+      logical, intent(in) :: valid_mbd_nl
+      integer, intent(in) :: lp_index(2)
+      integer, intent(in) :: n_sites
+      integer, intent(in) :: n_neigh(:)
+      integer, intent(in) :: neighbors_list(:)
+      integer, intent(in) :: neighbor_species(:)
+      real(dp), intent(in) :: rjs(:)
+      real(dp), intent(in) :: xyz(:, :)
+      real(dp), intent(in) :: local_properties(:, :)
+      real(dp), intent(in) :: local_properties_cart_der(:, :, :)
+      integer, intent(in) :: i_beg
+      integer, intent(in) :: i_end
+      integer, intent(in) :: j_beg
+      integer, intent(in) :: j_end
+      type(comm_t), intent(in) :: comm
+      real(dp), allocatable, intent(inout) :: this_energies_vdw(:)
+      real(dp), allocatable, intent(inout) :: this_forces_vdw(:, :)
+      real(dp), intent(inout) :: this_virial_vdw(1:3, 1:3)
+      real(dp), allocatable, intent(inout) :: this_local_virial_vdw_diag(:, :)
+      type(times_t), intent(inout) :: time
+      real(dp), allocatable :: de_da(:)
+      real(dp), allocatable :: de_dc(:)
+      integer :: info
+
+      if (.not. (params%vdw_type == "mbd-nl" .and. params%do_prediction)) return
+      if (.not. valid_mbd_nl) then
+         write (*, *) 'ERROR: vdw_type = "mbd-nl" without the mbd_nl_alpha_ratio and mbd_nl_c6_ratio local properties'
+         call turbogap_abort()
+      end if
+      call time_start(time%vdw, "vdw")
+
+      allocate (this_energies_vdw(1:n_sites))
+      this_energies_vdw = 0.d0
+      this_virial_vdw = 0.d0
+      if (params%do_forces) then
+         allocate (this_forces_vdw(1:3, 1:n_sites))
+         allocate (this_local_virial_vdw_diag(1:3, 1:n_sites))
+         this_forces_vdw = 0.d0
+         this_local_virial_vdw_diag = 0.d0
+      else
+!        the kernels add into a forces array whether or not they fill it
+         allocate (this_forces_vdw(1:3, 1:n_sites))
+      end if
+      allocate (de_da(1:n_sites))
+      allocate (de_dc(1:n_sites))
+      de_da = 0.d0
+      de_dc = 0.d0
+
+      call mbd_nl_energies_and_forces(n_neigh(i_beg:i_end), neighbors_list(j_beg:j_end), neighbor_species(j_beg:j_end), &
+                                      rjs(j_beg:j_end), xyz(1:3, j_beg:j_end), local_properties(1:n_sites, lp_index(1)), &
+                                      local_properties(1:n_sites, lp_index(2)), params%vdw_alpha0_ref, params%vdw_c6_ref, &
+                                      params%vdw_nl_rcut, params%vdw_nl_buffer, params%vdw_nl_beta, params%vdw_nl_a, &
+                                      params%do_forces, this_energies_vdw(i_beg:i_end), this_forces_vdw, &
+                                      this_virial_vdw, de_da, de_dc, info)
+      if (info == 1) then
+         write (*, *) 'ERROR: MBD-NL: the MBD matrix of a cluster is not positive definite (polarization catastrophe).'
+         call turbogap_abort()
+      else if (info == 2) then
+         write (*, *) 'ERROR: MBD-NL: an alpha_0 or C6 ratio is not positive; the ratio models are extrapolating.'
+         call turbogap_abort()
+      end if
+      call mbd_nl_tail(n_neigh(i_beg:i_end), neighbors_list(j_beg:j_end), neighbor_species(j_beg:j_end), &
+                       rjs(j_beg:j_end), xyz(1:3, j_beg:j_end), local_properties(1:n_sites, lp_index(1)), &
+                       local_properties(1:n_sites, lp_index(2)), params%vdw_alpha0_ref, params%vdw_c6_ref, &
+                       params%vdw_nl_rcut, params%vdw_nl_buffer, params%vdw_nl_rcut_2b, params%vdw_nl_buffer_2b, &
+                       params%vdw_nl_beta, params%vdw_nl_a, i_beg, params%do_forces, this_energies_vdw(i_beg:i_end), &
+                       this_forces_vdw, this_virial_vdw, de_da, de_dc)
+
+      if (params%do_forces) then
+         call comm_sum_all(comm, de_da, n_sites)
+         call comm_sum_all(comm, de_dc, n_sites)
+         call mbd_nl_lp_forces(n_neigh(i_beg:i_end), neighbors_list(j_beg:j_end), xyz(1:3, j_beg:j_end), de_da, de_dc, &
+                               local_properties_cart_der(1:3, j_beg:j_end, lp_index(1)), &
+                               local_properties_cart_der(1:3, j_beg:j_end, lp_index(2)), i_beg, this_forces_vdw, &
+                               this_virial_vdw)
+      else
+         deallocate (this_forces_vdw)
+      end if
+      call time_end(time%vdw, "vdw")
+   end subroutine compute_mbd_nl
 
 !  The ts+mbd scaling factors: from mbd_ts_scaling.dat when rank 0 finds one,
 !  otherwise 1, on the first step or outside MD.

@@ -6,14 +6,14 @@ keyword in `src/read_files.f90` and regenerate with `make docs`.
 
 ## Contents
 
-**The input file** &mdash; 306 keywords
+**The input file** &mdash; 312 keywords
 
 - [General](#general) (60)
 - [Run control](#run-control) (20)
 - [Molecular dynamics](#molecular-dynamics) (23)
 - [Nested sampling](#nested-sampling) (6)
 - [Monte Carlo](#monte-carlo) (35)
-- [Van der Waals](#van-der-waals) (33)
+- [Van der Waals](#van-der-waals) (39)
 - [Electrostatics](#electrostatics) (11)
 - [Experimental data (MAD)](#experimental-data-mad) (55)
 - [Electronic stopping and EPH](#electronic-stopping-and-eph) (32)
@@ -226,10 +226,10 @@ Tkatchenko-Scheffler and many-body dispersion.
 | `print_vdw_forces` | logical | `false` |  | all | Write the dispersion contribution to the forces separately. | see `vdw_type` |
 | `vdw_2b_rcut` | real | `15.0` | A | all | Cutoff of the pairwise part of the many-body dispersion. | needs `vdw_type`; see `vdw_2b_rcut2` |
 | `vdw_2b_rcut2` | real | `8.0` | A | all | Inner radius at which that pairwise part starts to be turned off; it is at full strength inside this and zero beyond vdw_2b_rcut. | needs `vdw_type`; see `vdw_2b_rcut` |
-| `vdw_alpha0_ref` | real list |  | bohr^3 | all | Free-atom static polarizability of each species, one value per entry in species. Together with vdw_c6_ref and vdw_r0_ref these are the reference data the Hirshfeld rescaling starts from. | needs `vdw_type`; see `vdw_c6_ref`; see `vdw_r0_ref` |
+| `vdw_alpha0_ref` | real list |  | A^3 | all | Free-atom static polarizability of each species, one value per entry in species. Together with vdw_c6_ref and vdw_r0_ref these are the reference data the Hirshfeld rescaling starts from. | needs `vdw_type`; see `vdw_c6_ref`; see `vdw_r0_ref` |
 | `vdw_buffer` | real | `1.0` | A | all | Width of the smooth turn-off applied at vdw_rcut, so the dispersion energy and its gradient reach zero together. | needs `vdw_type`; see `vdw_rcut` |
 | `vdw_buffer_inner` | real | `0.5` | A | all | Width of the smooth turn-on applied at vdw_rcut_inner. | needs `vdw_type`; see `vdw_rcut_inner` |
-| `vdw_c6_ref` | real list |  | Ha bohr^6 | all | Free-atom C6 coefficient of each species, one value per entry in species. | needs `vdw_type`; see `vdw_alpha0_ref`; see `vdw_r0_ref` |
+| `vdw_c6_ref` | real list |  | eV A^6 | all | Free-atom C6 coefficient of each species, one value per entry in species. | needs `vdw_type`; see `vdw_alpha0_ref`; see `vdw_r0_ref` |
 | `vdw_d` | real | `20.0` |  | all | Steepness of the Fermi damping function in the Tkatchenko-Scheffler energy. Larger makes the switch at vdw_sr*R0 sharper. | needs `vdw_type`; see `vdw_sr` |
 | `vdw_d_mbd` | real | `6.0` |  | all | The same steepness for the many-body dispersion. | needs `vdw_type`; see `vdw_sr_mbd` |
 | `vdw_hirsh_grad` | logical | `true` |  | all | Include the derivative of the Hirshfeld volumes with respect to positions in the dispersion forces. Switching it off gives a cheaper but inconsistent force. | needs `vdw_type` |
@@ -242,15 +242,21 @@ Tkatchenko-Scheffler and many-body dispersion.
 | `vdw_mbd_norder` | integer | `6` |  | all | Order at which the many-body expansion is truncated. | needs `vdw_type` |
 | `vdw_mbd_rcut` | real | `15.0` | A | all | Cutoff of the many-body dispersion term. | needs `vdw_type`; see `vdw_mbd_rcut2` |
 | `vdw_mbd_rcut2` | real | `8.0` | A | all | Inner radius at which the many-body term starts to be turned off. | needs `vdw_type`; see `vdw_mbd_rcut` |
+| `vdw_nl_a` | real | `6.0` |  | all | Steepness of the Fermi damping of the dipole coupling in MBD-NL. 6 is libMBD's value. | needs `vdw_type`; see `vdw_nl_beta` |
+| `vdw_nl_beta` | real | `0.81` |  | all | Range of the Fermi damping in MBD-NL, as a fraction of the sum of the two van der Waals radii. Fitted per functional: 0.81 for PBE, 0.83 for PBE0 and HSE (libMBD). | needs `vdw_type`; see `vdw_nl_a` |
+| `vdw_nl_buffer` | real | `1.5` | A | all | Width of the switch at the edge of each MBD-NL cluster: a member's coupling goes smoothly to zero from vdw_nl_rcut - vdw_nl_buffer to vdw_nl_rcut. | needs `vdw_type`; see `vdw_nl_rcut` |
+| `vdw_nl_buffer_2b` | real | `2.0` | A | all | Width of the switch that ends the MBD-NL pairwise tail at vdw_nl_rcut_2b. | needs `vdw_type`; see `vdw_nl_rcut_2b` |
+| `vdw_nl_rcut` | real | `7.0` | A | all | Radius of the cluster each atom's MBD-NL energy is taken from. Against exact periodic MBD-NL on amorphous Ge2Sb2Te5, 7 A with the pairwise tail gives forces within 2 meV/A and pressure within 2 MPa; the energy is low by a near-constant 2.6 meV/atom (6 A: 5.8, 8 A: 0.9, 10 A: 0.5). Cost grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8 and 10 A. | needs `vdw_type`; see `vdw_nl_buffer`; see `vdw_nl_rcut_2b` |
+| `vdw_nl_rcut_2b` | real | `20.0` | A | all | Range of the second-order pairwise tail that MBD-NL adds for the coupling beyond the clusters. Sets the neighbour-list cutoff. | needs `vdw_type`; see `vdw_nl_buffer_2b`; see `vdw_nl_rcut` |
 | `vdw_omega_ref` | real | `1.3` | Ha | all | Reference characteristic excitation frequency of the oscillator model. | needs `vdw_type` |
 | `vdw_polynomial` | logical | `false` |  | all | Use a polynomial cutoff for the dispersion rather than the default form. | needs `vdw_type`; see `poly_cut_xmin`; see `poly_cut_xmax` |
-| `vdw_r0_ref` | real list |  | bohr | all | Free-atom van der Waals radius of each species, one value per entry in species. | needs `vdw_type`; see `vdw_c6_ref`; see `vdw_alpha0_ref` |
+| `vdw_r0_ref` | real list |  | A | all | Free-atom van der Waals radius of each species, one value per entry in species. | needs `vdw_type`; see `vdw_c6_ref`; see `vdw_alpha0_ref` |
 | `vdw_rcut` | real | `25.0` | A | all | Cutoff of the pairwise Tkatchenko-Scheffler dispersion. | needs `vdw_type`; see `vdw_buffer` |
 | `vdw_rcut_inner` | real | `0.5` | A | all | Radius below which the dispersion is smoothly switched off, so that it does not double-count the short-range interaction the GAP already describes. | needs `vdw_type`; see `vdw_buffer_inner` |
 | `vdw_scs_rcut` | real | `5.0` | A | all | Cutoff of the self-consistent screening that turns free-atom polarizabilities into screened ones. | needs `vdw_type` |
 | `vdw_sr` | real | `0.94` |  | all | Position of the Fermi damping function in the Tkatchenko-Scheffler energy, as a fraction of the sum of the two van der Waals radii. Fitted per exchange-correlation functional. | needs `vdw_type`; see `vdw_d` |
 | `vdw_sr_mbd` | real | `0.83` |  | all | The same fraction for the many-body dispersion. | needs `vdw_type`; see `vdw_d_mbd` |
-| `vdw_type` | string | `none` |  | all | Which dispersion correction to add: "none", "ts" for Tkatchenko-Scheffler, "mbd" for many-body dispersion, or "ts+mbd" for both. Any other value aborts the run. The correction needs Hirshfeld volumes, so the GAP has to provide them. |  |
+| `vdw_type` | string | `none` |  | all | Which dispersion correction to add: "none", "ts" for Tkatchenko-Scheffler, "mbd" for many-body dispersion, "ts+mbd" for both, or "mbd-nl" for MBD-NL (Hermann and Tkatchenko, PRL 124, 146401). Any other value aborts the run. ts and mbd need Hirshfeld volumes, so the GAP has to provide them; mbd-nl needs the "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio" local properties, with vdw_alpha0_ref and vdw_c6_ref as the free-atom values they scale. |  |
 
 ## Electrostatics
 
@@ -461,7 +467,7 @@ The SOAP descriptor and the GAP fitted on it, one block per central species. Als
 | `l_max` | integer |  |  | Highest spherical-harmonic degree kept in the angular expansion. The descriptor's angular resolution, and the counterpart of n_max: the cost of the descriptor grows with both. | see `n_max`; see `atom_sigma_t` |
 | `local_property_alphas` | type(local_property_soap_turbo) list |  |  | Sparse-set coefficient file for each local property, one per property. | needs `n_local_properties`; sets `n_local_properties`; see `local_property_qs` |
 | `local_property_deltas` | type(local_property_soap_turbo) list |  |  | Prior scale for each local property, one per property, in whatever units that property has. | needs `n_local_properties`; see `delta` |
-| `local_property_labels` | type(local_property_soap_turbo) list |  |  | What each local property is, one name per property. The names are meaningful, not decorative: "hirshfeld_v" is what the van der Waals correction looks for, and "core_electron_be" is what the XPS spectrum is built from. Naming either one switches on the machinery that consumes it and records which slot it occupies. | needs `n_local_properties`; sets `n_local_properties`; sets `has_vdw`; sets `vdw_index`; sets `has_core_electron_be`; sets `core_electron_be_index`; see `local_property_qs`; see `local_property_alphas` |
+| `local_property_labels` | type(local_property_soap_turbo) list |  |  | What each local property is, one name per property. The names are meaningful, not decorative: "hirshfeld_v" is what the van der Waals correction looks for, "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio" what MBD-NL looks for (the VV static polarizability and C6 over the free atom's), and "core_electron_be" is what the XPS spectrum is built from. Naming either one switches on the machinery that consumes it and records which slot it occupies. | needs `n_local_properties`; sets `n_local_properties`; sets `has_vdw`; sets `vdw_index`; sets `has_core_electron_be`; sets `core_electron_be_index`; see `local_property_qs`; see `local_property_alphas` |
 | `local_property_qs` | type(local_property_soap_turbo) list |  |  | Sparse-set descriptor file for each local property, one per property. | needs `n_local_properties`; sets `n_local_properties`; see `local_property_alphas` |
 | `local_property_v0s` | type(local_property_soap_turbo) list |  |  | Baseline added to each local property's prediction, one per property. For Hirshfeld volumes this is the free-atom volume the fit is a correction to. | needs `n_local_properties` |
 | `local_property_zetas` | integer | `0` |  | Kernel exponent for each local property, one per property. The local properties are fitted with their own kernels and need not share the energy's zeta. | needs `n_local_properties`; see `zeta` |

@@ -74,6 +74,9 @@ module turbogap_setup
       logical :: valid_xps = .false.
       integer :: xps_idx
       integer :: vdw_lp_index
+!     columns of the alpha_0 and C6 ratio models of MBD-NL; 0 when the GAP has none
+      integer :: mbd_nl_lp_index(2) = 0
+      logical :: valid_mbd_nl = .false.
       integer :: core_be_lp_index
       logical :: valid_estat_charges = .false.
       integer :: charge_lp_index
@@ -154,7 +157,7 @@ contains
                                        soap_turbo_hypers, distance_2b_hypers, angle_3b_hypers, core_pot_hypers, &
                                        n_soap_turbo, n_distance_2b, n_angle_3b, n_core_pot, n_species, rcut_max, &
                                        valid_xps, xps_idx, vdw_lp_index, core_be_lp_index, &
-                                       valid_estat_charges, charge_lp_index, &
+                                       valid_estat_charges, charge_lp_index, valid_mbd_nl, mbd_nl_lp_index, &
                                        local_property_labels, local_property_indexes, n_local_properties_mpi, &
                                        has_local_properties_mpi, local_properties_n_sparse_mpi_soap_turbo, &
                                        local_properties_dim_mpi_soap_turbo, nrows, allelstopdata, &
@@ -182,6 +185,8 @@ contains
       logical, intent(inout) :: valid_xps
       integer, intent(inout) :: xps_idx
       integer, intent(inout) :: vdw_lp_index
+      logical, intent(inout) :: valid_mbd_nl
+      integer, intent(inout) :: mbd_nl_lp_index(2)
       integer, intent(inout) :: core_be_lp_index
       integer, intent(inout) :: charge_lp_index
       logical, intent(inout) :: valid_estat_charges
@@ -410,7 +415,14 @@ contains
 
             call get_irreducible_local_properties(params, n_local_properties_tot, n_soap_turbo, soap_turbo_hypers, &
                            local_property_labels, local_property_labels_temp, local_property_labels_temp2, local_property_indexes, &
-                                valid_vdw, vdw_lp_index, valid_estat_charges, charge_lp_index, core_be_lp_index, valid_xps, xps_idx)
+                                       valid_vdw, vdw_lp_index, valid_estat_charges, charge_lp_index, core_be_lp_index, valid_xps, &
+                                                  xps_idx, valid_mbd_nl, mbd_nl_lp_index)
+
+            if (params%vdw_type == "mbd-nl" .and. .not. valid_mbd_nl) then
+               write (*, *) 'ERROR: vdw_type = "mbd-nl" needs the local properties "mbd_nl_alpha_ratio" and'
+               write (*, *) '       "mbd_nl_c6_ratio" in the GAP; this one has not both.'
+               call turbogap_abort()
+            end if
 
 !           XPS data is fitted through a core_electron_be local property. Without
 !           one there is no predicted spectrum, and the first step read past it.
@@ -454,6 +466,8 @@ contains
               & MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
          call mpi_bcast(valid_vdw, 1,&
               & MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+         call mpi_bcast(valid_mbd_nl, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+         call mpi_bcast(mbd_nl_lp_index, 2, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
          call mpi_bcast(valid_estat_charges, 1,&
               & MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
          !   Both of these are decided from the .gap file, which only rank 0 reads

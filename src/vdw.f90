@@ -6624,6 +6624,21 @@ contains
 !     These values are given by Chu and Dalgarno (J Chem Phys 121, 4083 [2004])
          alpha0 = 25.d0*Bohr**3
          C6 = 185.d0*Hartree*Bohr**6
+      else if (element == "Ge" .or. element == "Sb" .or. element == "Te") then
+!     libMBD's ts_vdw_params, the free-atom values FHI-aims' TS, MBD and MBD-NL use
+         if (element == "Ge") then
+            alpha0 = 41.d0*Bohr**3
+            C6 = 354.d0*Hartree*Bohr**6
+            R0 = 4.2d0*Bohr
+         else if (element == "Sb") then
+            alpha0 = 43.67197d0*Bohr**3
+            C6 = 459.322d0*Hartree*Bohr**6
+            R0 = 4.276d0*Bohr
+         else
+            alpha0 = 37.65d0*Bohr**3
+            C6 = 396.d0*Hartree*Bohr**6
+            R0 = 4.22d0*Bohr
+         end if
       else
          if (rank == 0) then
             write (*, *) '                                       |'

@@ -1078,6 +1078,13 @@ contains
 !   If we don't use van der Waals, then unset the default cutoff
       if (params%vdw_type == "none") then
          params%vdw_rcut = 0.d0
+      else if (params%vdw_type == "mbd-nl") then
+!     no TS term: vdw_rcut only carries the MBD-NL reach to the neighbour list
+         params%vdw_rcut = max(params%vdw_nl_rcut, params%vdw_nl_rcut_2b)
+         if (params%vdw_nl_buffer > params%vdw_nl_rcut .or. params%vdw_nl_buffer_2b > params%vdw_nl_rcut_2b) then
+            write (*, *) "ERROR: vdw_nl_buffer and vdw_nl_buffer_2b must not exceed their cutoffs"
+            call turbogap_abort()
+         end if
       else
 !     If van der Waals is enabled, make sure the inner and outer cutoff regions do not overlap
 !     and other sanity checks
@@ -1477,7 +1484,7 @@ contains
 !     Do not write forces
          params%write_array_property(4) = .false.
       end if
-      if (params%vdw_type == "none") then
+      if (params%vdw_type == "none" .or. params%vdw_type == "mbd-nl") then
 !     Do not write Hirshfeld volume
          params%write_array_property(7) = .false.
       end if
@@ -3792,7 +3799,7 @@ contains
          !> Free-atom static polarizability of each species, one value per entry in species. Together
          !> with vdw_c6_ref and vdw_r0_ref these are the reference data the Hirshfeld rescaling starts
          !> from.
-         !> @units bohr^3
+         !> @units A^3
          !> @needs vdw_type
          !> @see vdw_c6_ref, vdw_r0_ref
       else if (keyword == "vdw_alpha0_ref") then
@@ -3824,7 +3831,7 @@ contains
          if (rank == 0) call print_parameter("vdw_buffer_inner", params%vdw_buffer_inner)
          !> @kw vdw_c6_ref
          !> Free-atom C6 coefficient of each species, one value per entry in species.
-         !> @units Ha bohr^6
+         !> @units eV A^6
          !> @needs vdw_type
          !> @see vdw_alpha0_ref, vdw_r0_ref
       else if (keyword == "vdw_c6_ref") then
@@ -3968,7 +3975,7 @@ contains
          if (rank == 0) call print_parameter("vdw_polynomial", params%vdw_polynomial)
          !> @kw vdw_r0_ref
          !> Free-atom van der Waals radius of each species, one value per entry in species.
-         !> @units bohr
+         !> @units A
          !> @needs vdw_type
          !> @see vdw_c6_ref, vdw_alpha0_ref
       else if (keyword == "vdw_r0_ref") then
@@ -4026,10 +4033,77 @@ contains
          read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_sr_mbd
          call check_iostatus(iostatus, keyword)
          if (rank == 0) call print_parameter("vdw_sr_mbd", params%vdw_sr_mbd)
+         !> @kw vdw_nl_a
+         !> Steepness of the Fermi damping of the dipole coupling in MBD-NL. 6 is libMBD's value.
+         !> @needs vdw_type
+         !> @see vdw_nl_beta
+      else if (keyword == "vdw_nl_a") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_a
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_a", params%vdw_nl_a)
+         !> @kw vdw_nl_beta
+         !> Range of the Fermi damping in MBD-NL, as a fraction of the sum of the two van der Waals
+         !> radii. Fitted per functional: 0.81 for PBE, 0.83 for PBE0 and HSE (libMBD).
+         !> @needs vdw_type
+         !> @see vdw_nl_a
+      else if (keyword == "vdw_nl_beta") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_beta
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_beta", params%vdw_nl_beta)
+         !> @kw vdw_nl_buffer
+         !> Width of the switch at the edge of each MBD-NL cluster: a member's coupling goes smoothly to
+         !> zero from vdw_nl_rcut - vdw_nl_buffer to vdw_nl_rcut.
+         !> @units A
+         !> @needs vdw_type
+         !> @see vdw_nl_rcut
+      else if (keyword == "vdw_nl_buffer") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_buffer
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_buffer", params%vdw_nl_buffer)
+         !> @kw vdw_nl_buffer_2b
+         !> Width of the switch that ends the MBD-NL pairwise tail at vdw_nl_rcut_2b.
+         !> @units A
+         !> @needs vdw_type
+         !> @see vdw_nl_rcut_2b
+      else if (keyword == "vdw_nl_buffer_2b") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_buffer_2b
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_buffer_2b", params%vdw_nl_buffer_2b)
+         !> @kw vdw_nl_rcut
+         !> Radius of the cluster each atom's MBD-NL energy is taken from. Against exact periodic MBD-NL on
+         !> amorphous Ge2Sb2Te5, 7 A with the pairwise tail gives forces within 2 meV/A and pressure within
+         !> 2 MPa; the energy is low by a near-constant 2.6 meV/atom (6 A: 5.8, 8 A: 0.9, 10 A: 0.5). Cost
+         !> grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per
+         !> call at 6, 7, 8 and 10 A.
+         !> @units A
+         !> @needs vdw_type
+         !> @see vdw_nl_buffer, vdw_nl_rcut_2b
+      else if (keyword == "vdw_nl_rcut") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_rcut
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_rcut", params%vdw_nl_rcut)
+         !> @kw vdw_nl_rcut_2b
+         !> Range of the second-order pairwise tail that MBD-NL adds for the coupling beyond the
+         !> clusters. Sets the neighbour-list cutoff.
+         !> @units A
+         !> @needs vdw_type
+         !> @see vdw_nl_buffer_2b, vdw_nl_rcut
+      else if (keyword == "vdw_nl_rcut_2b") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_rcut_2b
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_rcut_2b", params%vdw_nl_rcut_2b)
          !> @kw vdw_type
          !> Which dispersion correction to add: "none", "ts" for Tkatchenko-Scheffler, "mbd" for
-         !> many-body dispersion, or "ts+mbd" for both. Any other value aborts the run. The correction
-         !> needs Hirshfeld volumes, so the GAP has to provide them.
+         !> many-body dispersion, "ts+mbd" for both, or "mbd-nl" for MBD-NL (Hermann and Tkatchenko,
+         !> PRL 124, 146401). Any other value aborts the run. ts and mbd need Hirshfeld volumes, so the
+         !> GAP has to provide them; mbd-nl needs the "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio" local
+         !> properties, with vdw_alpha0_ref and vdw_c6_ref as the free-atom values they scale.
       else if (keyword == "vdw_type") then
          backspace (unit)
          read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_type
@@ -4043,6 +4117,8 @@ contains
          else if (params%vdw_type == "mbd") then
             continue
          else if (params%vdw_type == "ts+mbd") then
+            continue
+         else if (params%vdw_type == "mbd-nl") then
             continue
          else
             write (*, *) "ERROR: I do not recognize the vdw_type keyword ", params%vdw_type
@@ -6318,7 +6394,9 @@ contains
                      !> @kw local_property_labels
                      !> What each local property is, one name per property. The names are meaningful,
                      !> not decorative: "hirshfeld_v" is what the van der Waals correction looks for,
-                     !> and "core_electron_be" is what the XPS spectrum is built from. Naming either
+                     !> "mbd_nl_alpha_ratio" and "mbd_nl_c6_ratio" what MBD-NL looks for (the VV static
+                     !> polarizability and C6 over the free atom's), and "core_electron_be" is what the
+                     !> XPS spectrum is built from. Naming either
                      !> one switches on the machinery that consumes it and records which slot it
                      !> occupies.
                      !> @needs n_local_properties
@@ -6339,6 +6417,12 @@ contains
 !                          truncating it at zero is what this path has always
 !                          done. Every other local property keeps the type's
 !                          default of .false. -- see local_property_predict.
+                           soap_turbo_hypers(n_soap_turbo)%local_property_models(nw)%zero_trunc = .true.
+                        end if
+
+!                       The MBD-NL ratios: positive by construction, so floored like the volumes
+                        if (trim(soap_turbo_hypers(n_soap_turbo)%local_property_models(nw)%label) == "mbd_nl_alpha_ratio" &
+                            .or. trim(soap_turbo_hypers(n_soap_turbo)%local_property_models(nw)%label) == "mbd_nl_c6_ratio") then
                            soap_turbo_hypers(n_soap_turbo)%local_property_models(nw)%zero_trunc = .true.
                         end if
 
@@ -6943,7 +7027,8 @@ contains
 
    subroutine get_irreducible_local_properties(params, n_local_properties_tot, n_soap_turbo, soap_turbo_hypers, &
                            local_property_labels, local_property_labels_temp, local_property_labels_temp2, local_property_indexes, &
-                                valid_vdw, vdw_lp_index, valid_estat_charges, charge_lp_index, core_be_lp_index, valid_xps, xps_idx)
+                                       valid_vdw, vdw_lp_index, valid_estat_charges, charge_lp_index, core_be_lp_index, valid_xps, &
+                                               xps_idx, valid_mbd_nl, mbd_nl_lp_index)
       implicit none
       type(input_parameters), intent(inout) :: params
       integer, intent(in) :: n_soap_turbo
@@ -6954,6 +7039,8 @@ contains
       character*1024, allocatable, intent(inout) :: local_property_labels_temp2(:)
       integer, allocatable, intent(inout) :: local_property_indexes(:)
       integer, intent(inout) :: vdw_lp_index
+      integer, intent(inout) :: mbd_nl_lp_index(2)
+      logical, intent(inout) :: valid_mbd_nl
       integer, intent(inout) :: core_be_lp_index
       integer, intent(inout) :: charge_lp_index
       integer, intent(inout) :: xps_idx
@@ -7076,6 +7163,9 @@ contains
                      end do
                   end if
 
+                  if (trim(local_property_labels(j)) == "mbd_nl_alpha_ratio") mbd_nl_lp_index(1) = i
+                  if (trim(local_property_labels(j)) == "mbd_nl_c6_ratio") mbd_nl_lp_index(2) = i
+
                   if (trim(local_property_labels(j)) == "atomic_charge") then
                      charge_lp_index = i
                      valid_estat_charges = .true.
@@ -7118,6 +7208,18 @@ contains
                      end do
                   end if
 
+               end if
+            end do
+         end do
+
+!        MBD-NL needs both ratio models, and their derivatives for forces
+         valid_mbd_nl = all(mbd_nl_lp_index > 0)
+         do k2 = 1, n_soap_turbo
+            do k = 1, soap_turbo_hypers(k2)%n_local_properties
+               if (trim(soap_turbo_hypers(k2)%local_property_models(k)%label) == "mbd_nl_alpha_ratio" .or. &
+                   trim(soap_turbo_hypers(k2)%local_property_models(k)%label) == "mbd_nl_c6_ratio") then
+                  soap_turbo_hypers(k2)%local_property_models(k)%do_derivatives = &
+                     (params%do_derivatives .or. params%do_forces) .and. params%vdw_type == "mbd-nl"
                end if
             end do
          end do

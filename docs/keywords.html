@@ -240,7 +240,7 @@ footer {
 <header class="masthead">
 <p class="eyebrow">TurboGAP &middot; keyword reference</p>
 <h1>Keywords</h1>
-<p class="lede">365 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
+<p class="lede">371 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
 </header>
 <nav class="rail" aria-label="Groups">
 <p class="railhead">the input file</p>
@@ -249,7 +249,7 @@ footer {
 <a href="#molecular-dynamics"><span>Molecular dynamics</span><span class="n">23</span></a>
 <a href="#nested-sampling"><span>Nested sampling</span><span class="n">6</span></a>
 <a href="#monte-carlo"><span>Monte Carlo</span><span class="n">35</span></a>
-<a href="#van-der-waals"><span>Van der Waals</span><span class="n">33</span></a>
+<a href="#van-der-waals"><span>Van der Waals</span><span class="n">39</span></a>
 <a href="#electrostatics"><span>Electrostatics</span><span class="n">11</span></a>
 <a href="#experimental-data-mad"><span>Experimental data (MAD)</span><span class="n">55</span></a>
 <a href="#electronic-stopping-and-eph"><span>Electronic stopping and EPH</span><span class="n">32</span></a>
@@ -1678,7 +1678,7 @@ footer {
 <td class="kw"><code>vdw_alpha0_ref</code></td>
 <td class="ty">real list</td>
 <td class="df"></td>
-<td class="un">bohr^3</td>
+<td class="un">A^3</td>
 <td class="mo">all</td>
 <td class="de">Free-atom static polarizability of each species, one value per entry in species. Together with vdw_c6_ref and vdw_r0_ref these are the reference data the Hirshfeld rescaling starts from.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_c6_ref</code></span><span class="dep">see <code>vdw_r0_ref</code></span></td>
@@ -1705,7 +1705,7 @@ footer {
 <td class="kw"><code>vdw_c6_ref</code></td>
 <td class="ty">real list</td>
 <td class="df"></td>
-<td class="un">Ha bohr^6</td>
+<td class="un">eV A^6</td>
 <td class="mo">all</td>
 <td class="de">Free-atom C6 coefficient of each species, one value per entry in species.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_alpha0_ref</code></span><span class="dep">see <code>vdw_r0_ref</code></span></td>
@@ -1818,6 +1818,60 @@ footer {
 <td class="de">Inner radius at which the many-body term starts to be turned off.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_mbd_rcut</code></span></td>
 </tr>
+<tr data-h="vdw_nl_a steepness of the fermi damping of the dipole coupling in mbd-nl. 6 is libmbd&#x27;s value." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_a</code></td>
+<td class="ty">real</td>
+<td class="df"><code>6.0</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">Steepness of the Fermi damping of the dipole coupling in MBD-NL. 6 is libMBD&#x27;s value.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_beta</code></span></td>
+</tr>
+<tr data-h="vdw_nl_beta range of the fermi damping in mbd-nl, as a fraction of the sum of the two van der waals radii. fitted per functional: 0.81 for pbe, 0.83 for pbe0 and hse (libmbd)." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_beta</code></td>
+<td class="ty">real</td>
+<td class="df"><code>0.81</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">Range of the Fermi damping in MBD-NL, as a fraction of the sum of the two van der Waals radii. Fitted per functional: 0.81 for PBE, 0.83 for PBE0 and HSE (libMBD).</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_a</code></span></td>
+</tr>
+<tr data-h="vdw_nl_buffer width of the switch at the edge of each mbd-nl cluster: a member&#x27;s coupling goes smoothly to zero from vdw_nl_rcut - vdw_nl_buffer to vdw_nl_rcut." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_buffer</code></td>
+<td class="ty">real</td>
+<td class="df"><code>1.5</code></td>
+<td class="un">A</td>
+<td class="mo">all</td>
+<td class="de">Width of the switch at the edge of each MBD-NL cluster: a member&#x27;s coupling goes smoothly to zero from vdw_nl_rcut - vdw_nl_buffer to vdw_nl_rcut.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_rcut</code></span></td>
+</tr>
+<tr data-h="vdw_nl_buffer_2b width of the switch that ends the mbd-nl pairwise tail at vdw_nl_rcut_2b." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_buffer_2b</code></td>
+<td class="ty">real</td>
+<td class="df"><code>2.0</code></td>
+<td class="un">A</td>
+<td class="mo">all</td>
+<td class="de">Width of the switch that ends the MBD-NL pairwise tail at vdw_nl_rcut_2b.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_rcut_2b</code></span></td>
+</tr>
+<tr data-h="vdw_nl_rcut radius of the cluster each atom&#x27;s mbd-nl energy is taken from. against exact periodic mbd-nl on amorphous ge2sb2te5, 7 a with the pairwise tail gives forces within 2 mev/a and pressure within 2 mpa; the energy is low by a near-constant 2.6 mev/atom (6 a: 5.8, 8 a: 0.9, 10 a: 0.5). cost grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8 and 10 a." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_rcut</code></td>
+<td class="ty">real</td>
+<td class="df"><code>7.0</code></td>
+<td class="un">A</td>
+<td class="mo">all</td>
+<td class="de">Radius of the cluster each atom&#x27;s MBD-NL energy is taken from. Against exact periodic MBD-NL on amorphous Ge2Sb2Te5, 7 A with the pairwise tail gives forces within 2 meV/A and pressure within 2 MPa; the energy is low by a near-constant 2.6 meV/atom (6 A: 5.8, 8 A: 0.9, 10 A: 0.5). Cost grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8 and 10 A.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_buffer</code></span><span class="dep">see <code>vdw_nl_rcut_2b</code></span></td>
+</tr>
+<tr data-h="vdw_nl_rcut_2b range of the second-order pairwise tail that mbd-nl adds for the coupling beyond the clusters. sets the neighbour-list cutoff." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_rcut_2b</code></td>
+<td class="ty">real</td>
+<td class="df"><code>20.0</code></td>
+<td class="un">A</td>
+<td class="mo">all</td>
+<td class="de">Range of the second-order pairwise tail that MBD-NL adds for the coupling beyond the clusters. Sets the neighbour-list cutoff.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_buffer_2b</code></span><span class="dep">see <code>vdw_nl_rcut</code></span></td>
+</tr>
 <tr data-h="vdw_omega_ref reference characteristic excitation frequency of the oscillator model." data-m="predict md mc soap ipi">
 <td class="kw"><code>vdw_omega_ref</code></td>
 <td class="ty">real</td>
@@ -1840,7 +1894,7 @@ footer {
 <td class="kw"><code>vdw_r0_ref</code></td>
 <td class="ty">real list</td>
 <td class="df"></td>
-<td class="un">bohr</td>
+<td class="un">A</td>
 <td class="mo">all</td>
 <td class="de">Free-atom van der Waals radius of each species, one value per entry in species.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_c6_ref</code></span><span class="dep">see <code>vdw_alpha0_ref</code></span></td>
@@ -1890,13 +1944,13 @@ footer {
 <td class="de">The same fraction for the many-body dispersion.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_d_mbd</code></span></td>
 </tr>
-<tr data-h="vdw_type which dispersion correction to add: &quot;none&quot;, &quot;ts&quot; for tkatchenko-scheffler, &quot;mbd&quot; for many-body dispersion, or &quot;ts+mbd&quot; for both. any other value aborts the run. the correction needs hirshfeld volumes, so the gap has to provide them." data-m="predict md mc soap ipi">
+<tr data-h="vdw_type which dispersion correction to add: &quot;none&quot;, &quot;ts&quot; for tkatchenko-scheffler, &quot;mbd&quot; for many-body dispersion, &quot;ts+mbd&quot; for both, or &quot;mbd-nl&quot; for mbd-nl (hermann and tkatchenko, prl 124, 146401). any other value aborts the run. ts and mbd need hirshfeld volumes, so the gap has to provide them; mbd-nl needs the &quot;mbd_nl_alpha_ratio&quot; and &quot;mbd_nl_c6_ratio&quot; local properties, with vdw_alpha0_ref and vdw_c6_ref as the free-atom values they scale." data-m="predict md mc soap ipi">
 <td class="kw"><code>vdw_type</code></td>
 <td class="ty">string</td>
 <td class="df"><code>none</code></td>
 <td class="un"></td>
 <td class="mo">all</td>
-<td class="de">Which dispersion correction to add: &quot;none&quot;, &quot;ts&quot; for Tkatchenko-Scheffler, &quot;mbd&quot; for many-body dispersion, or &quot;ts+mbd&quot; for both. Any other value aborts the run. The correction needs Hirshfeld volumes, so the GAP has to provide them.</td>
+<td class="de">Which dispersion correction to add: &quot;none&quot;, &quot;ts&quot; for Tkatchenko-Scheffler, &quot;mbd&quot; for many-body dispersion, &quot;ts+mbd&quot; for both, or &quot;mbd-nl&quot; for MBD-NL (Hermann and Tkatchenko, PRL 124, 146401). Any other value aborts the run. ts and mbd need Hirshfeld volumes, so the GAP has to provide them; mbd-nl needs the &quot;mbd_nl_alpha_ratio&quot; and &quot;mbd_nl_c6_ratio&quot; local properties, with vdw_alpha0_ref and vdw_c6_ref as the free-atom values they scale.</td>
 <td class="dp"></td>
 </tr>
 </tbody></table></div></section>
@@ -3275,12 +3329,12 @@ footer {
 <td class="de">Prior scale for each local property, one per property, in whatever units that property has.</td>
 <td class="dp"><span class="dep">needs <code>n_local_properties</code></span><span class="dep">see <code>delta</code></span></td>
 </tr>
-<tr data-h="local_property_labels what each local property is, one name per property. the names are meaningful, not decorative: &quot;hirshfeld_v&quot; is what the van der waals correction looks for, and &quot;core_electron_be&quot; is what the xps spectrum is built from. naming either one switches on the machinery that consumes it and records which slot it occupies." data-m="">
+<tr data-h="local_property_labels what each local property is, one name per property. the names are meaningful, not decorative: &quot;hirshfeld_v&quot; is what the van der waals correction looks for, &quot;mbd_nl_alpha_ratio&quot; and &quot;mbd_nl_c6_ratio&quot; what mbd-nl looks for (the vv static polarizability and c6 over the free atom&#x27;s), and &quot;core_electron_be&quot; is what the xps spectrum is built from. naming either one switches on the machinery that consumes it and records which slot it occupies." data-m="">
 <td class="kw"><code>local_property_labels</code></td>
 <td class="ty">type(local_property_soap_turbo) list</td>
 <td class="df"></td>
 <td class="un"></td>
-<td class="de">What each local property is, one name per property. The names are meaningful, not decorative: &quot;hirshfeld_v&quot; is what the van der Waals correction looks for, and &quot;core_electron_be&quot; is what the XPS spectrum is built from. Naming either one switches on the machinery that consumes it and records which slot it occupies.</td>
+<td class="de">What each local property is, one name per property. The names are meaningful, not decorative: &quot;hirshfeld_v&quot; is what the van der Waals correction looks for, &quot;mbd_nl_alpha_ratio&quot; and &quot;mbd_nl_c6_ratio&quot; what MBD-NL looks for (the VV static polarizability and C6 over the free atom&#x27;s), and &quot;core_electron_be&quot; is what the XPS spectrum is built from. Naming either one switches on the machinery that consumes it and records which slot it occupies.</td>
 <td class="dp"><span class="dep">needs <code>n_local_properties</code></span><span class="dep">sets <code>n_local_properties</code></span><span class="dep">sets <code>has_vdw</code></span><span class="dep">sets <code>vdw_index</code></span><span class="dep">sets <code>has_core_electron_be</code></span><span class="dep">sets <code>core_electron_be_index</code></span><span class="dep">see <code>local_property_qs</code></span><span class="dep">see <code>local_property_alphas</code></span></td>
 </tr>
 <tr data-h="local_property_qs sparse-set descriptor file for each local property, one per property." data-m="">

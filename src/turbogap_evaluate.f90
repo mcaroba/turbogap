@@ -46,7 +46,7 @@ module turbogap_evaluate
    use turbogap_ir, only: ir_run_t, ir_before_evaluate, ir_push_frame, ir_after_forces
    use turbogap_soap, only: compute_soap
    use turbogap_estat, only: compute_estat
-   use turbogap_vdw, only: vdw_state, compute_vdw, vdw_read_ts_scaling
+   use turbogap_vdw, only: vdw_state, compute_vdw, compute_mbd_nl, vdw_read_ts_scaling
    use turbogap_exp, only: compute_exp_xps, compute_exp_spectra
    use turbogap_output, only: print_single_point_energies, write_debug_forces, write_single_point
    use gap_backend, only: gap_backend_begin, gap_backend_end, add_2b_contribution, &
@@ -205,6 +205,13 @@ contains
                        res%this_local_virial_vdw_diag, res%energies_vdw_corr, res%forces_vdw_corr, &
                        res%local_virial_vdw_diag_corr, res%mbd_ts_scaling, res%this_mbd_ts_scaling, &
                        res%update_mbd_ts_scaling, time)
+
+      call compute_mbd_nl(params, model%valid_mbd_nl, model%mbd_nl_lp_index, state%n_sites, &
+                          nl%n_neigh, nl%neighbors_list, nl%neighbor_species, nl%rjs, nl%xyz, &
+                          res%local_properties, res%local_properties_cart_der, &
+                          dom%i_beg, dom%i_end, dom%j_beg, dom%j_end, comm, &
+                          res%this_energies_vdw, res%this_forces_vdw, res%this_virial_vdw, &
+                          res%this_local_virial_vdw_diag, time)
 
       !--- EXPERIMENTAL SPECTRUM CALCULATION AND FORCES ---!
 

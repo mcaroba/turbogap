@@ -805,6 +805,13 @@ module types
       real(dp), allocatable :: vdw_c6_ref(:)
       real(dp), allocatable :: vdw_r0_ref(:)
       real(dp), allocatable :: vdw_alpha0_ref(:)
+!     MBD-NL (vdw_type = "mbd-nl"): cluster radius and switch, second-order tail range and switch (A), damping
+      real(dp) :: vdw_nl_rcut = 7.d0
+      real(dp) :: vdw_nl_buffer = 1.5d0
+      real(dp) :: vdw_nl_rcut_2b = 20.d0
+      real(dp) :: vdw_nl_buffer_2b = 2.d0
+      real(dp) :: vdw_nl_beta = 0.81d0
+      real(dp) :: vdw_nl_a = 6.d0
 
       logical :: vdw_hirsh_grad = .true.
       logical :: print_vdw_forces = .false.

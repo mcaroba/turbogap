@@ -246,6 +246,7 @@ contains
       if (.not. comm_with_mpi) why = "a build without MPI"
       if (.not. params%do_prediction) why = "a run without do_prediction"
       if (trim(params%vdw_type) == "mbd" .or. trim(params%vdw_type) == "ts+mbd") why = "MBD van der Waals"
+      if (trim(params%vdw_type) == "mbd-nl") why = "MBD-NL van der Waals"
    end function legacy_unsupported
 
 !  The first part of the run that the domain integrator does not do yet, or

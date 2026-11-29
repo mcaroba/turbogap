@@ -103,7 +103,7 @@ program turbogap
                                  model%n_soap_turbo, model%n_distance_2b, model%n_angle_3b, model%n_core_pot, model%n_species, &
                                  model%rcut_max, &
                                  model%valid_xps, model%xps_idx, model%vdw_lp_index, model%core_be_lp_index, &
-                                 model%valid_estat_charges, model%charge_lp_index, &
+                                 model%valid_estat_charges, model%charge_lp_index, model%valid_mbd_nl, model%mbd_nl_lp_index, &
                                  model%local_property_labels, model%local_property_indexes, model%n_local_properties_mpi, &
                                  model%has_local_properties_mpi, model%local_properties_n_sparse_mpi_soap_turbo, &
                                  model%local_properties_dim_mpi_soap_turbo, dyn%nrows, dyn%allelstopdata, &
