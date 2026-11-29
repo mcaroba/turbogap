@@ -133,6 +133,11 @@ jobs:
         working-directory: turbogap
         run: TURBOGAP_PYTHON=python tests/dipole/run.sh
 
+      - name: MBD-NL against an independent MBD, and its gradients
+        if: always()
+        working-directory: turbogap
+        run: LIBS="-llapack -lblas" TURBOGAP_PYTHON=python tests/mbd_nl/run.sh
+
       # Cheap checks, each against something that is not this code: an
       # analytic result, a second implementation, or a property the answer
       # must have whatever the numbers are.
@@ -254,6 +259,11 @@ jobs:
         if: always()
         working-directory: turbogap
         run: TURBOGAP_PYTHON=python tests/vdw_fd/run.sh
+
+      - name: MBD-NL forces against a finite difference
+        if: always()
+        working-directory: turbogap
+        run: TURBOGAP_PYTHON=python tests/mbd_nl_fd/run.sh
 
       - name: GAP forces against a finite difference
         if: always()
