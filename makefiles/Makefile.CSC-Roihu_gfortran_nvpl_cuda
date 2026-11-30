@@ -1,0 +1,13 @@
+# Makefile.CSC-Roihu_gfortran_openblas_cuda with NVIDIA's NVPL BLAS and LAPACK (from NVHPC) in place of OpenBLAS.
+# Same modules, plus nothing: the libraries are linked by path and found at run time through the rpath.
+#
+# Why: MBD-NL solves one dense eigenproblem per atom on OpenMP threads. Roihu's OpenBLAS (USE_OPENMP USE_LOCKING)
+# serialises concurrent calls on its buffer lock: on 72 Grace threads dsyevd + 2 dgemm at n = 144 take 4.7 ms per
+# thread against 1.8 ms on one, where NVPL's sequential libraries take 2.2 against 1.9
+# (gst_mbd-nl_eig-bench2_gh200, 2026-11-30). The sequential variants because every call comes from inside a team.
+
+include makefiles/Makefile.CSC-Roihu_gfortran_openblas_cuda
+
+comma := ,
+NVPL_LIB ?= /appl/soft/manual/general/aarch64/nvhpc/Linux_aarch64/26.11/REDIST/math_libs/nvpl/lib
+LIBS := $(subst -lopenblas,-L$(NVPL_LIB) -Wl$(comma)-rpath$(comma)$(NVPL_LIB) -lnvpl_lapack_lp64_seq -lnvpl_blas_lp64_seq -lnvpl_lapack_core -lnvpl_blas_core,$(LIBS))
