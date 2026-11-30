@@ -8,5 +8,5 @@
 	branch = gpu
 [submodule "src/hop"]
 	path = src/hop
-	url = https://github.com/cschpc/hop.git
+	url = https://github.com/TiganyZ/hop.git
 	branch = master
