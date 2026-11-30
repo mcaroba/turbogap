@@ -50,7 +50,7 @@ else
 endif
 
 CUDA_LIB_PATH = "$(CUDA_HOME)/targets/x86_64-linux/lib"
-LIBS = -L$(CUDA_LIB_PATH) -lopenblas -lcudart -lcuda -lcublas -lstdc++  -lnvToolsExt
+LIBS = -L$(CUDA_LIB_PATH) -lopenblas -lcudart -lcuda -lcublas -lcusolver -lstdc++  -lnvToolsExt
 
 
 

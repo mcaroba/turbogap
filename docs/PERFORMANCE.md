@@ -297,6 +297,41 @@ What made it fast:
 - **GPU**: the pair blocks, the series and the 2b force terms run on the
   device, each host thread on a stream of its own.
 
+## MBD-NL van der Waals
+
+Each atom's MBD-NL energy is the exact MBD energy of its cluster (`vdw_nl_rcut`, 7 A): one dense
+eigendecomposition of a 3n x 3n matrix and two products of that size per atom, about 30 Mflop for the ~48
+atoms of a 7 A cluster in amorphous Ge2Sb2Te5. That is nearly all of the time.
+
+Measured on 24,300-atom a-GST in biased neutron MAD (25 A pdf), one GH200 at 1 x 72, vdW time per force
+call; the rest of that step is 0.07 s:
+
+| | `vdw_nl_rcut` 7 A | 6 A |
+| --- | ---: | ---: |
+| 5e0ae47: serial tail and ratio-model forces, OpenBLAS | 4.17 s | |
+| threaded tail and ratio-model forces | 1.64 s | 0.95 s |
+| NVPL in place of OpenBLAS | 0.84 s | 0.47 s |
+| device and host threads together (the default) | 0.48 s | 0.24 s |
+
+What made it fast:
+
+- **No serial loops**: the second-order tail runs over every pair out to `vdw_nl_rcut_2b` (20 A, about a
+  thousand neighbours an atom). It is threaded over centres, each taking twice its own share, since the pair
+  term is symmetric, so nothing is written to a neighbour. The ratio-model forces keep only the pairs inside
+  the models' cutoff, and the cluster slots only the cluster members.
+- **NVPL on Grace**: Roihu's OpenBLAS (USE_OPENMP, USE_LOCKING) serialises concurrent calls from 72 threads on
+  a lock. dsyevd and two dgemm at n = 144 take 4.7 ms a thread with 72 threads against 1.8 ms alone; NVPL's
+  sequential libraries take 2.2 against 1.9. `makefiles/Makefile.CSC-Roihu_gfortran_nvpl_cuda` links them.
+- **Device beside the host**: with `vdw_nl_device` (on by default) the device takes the smallest clusters, as
+  many as the measured speeds of device and host make even (`vdw_nl_device_share`), and solves them with
+  cuSOLVER's batched eigensolver and batched GEMMs while the host threads solve the rest. The batched
+  eigensolver takes 8 us a matrix at 96 rows, 12 at 128 and 29 at 144, and above 128 rows it blocks its
+  caller, so the device work is queued from a thread of its own. cuSOLVER only: elsewhere the host threads
+  solve every cluster.
+
+Use one rank per GH200 with 72 threads. `vdw_nl_rcut` 6 A halves the cost again: against exact MBD-NL the
+forces are within 2.3 meV/A (1.7 at 7 A) and the energy is low by a constant 5.8 meV/atom (2.6).
+
 ## The checks behind these numbers
 
 What the measured code was tested with, and where:

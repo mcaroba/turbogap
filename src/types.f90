@@ -833,6 +833,9 @@ module types
       logical :: vdw_mbd_grad = .true.
       logical :: vdw_mbd_cent_appr = .true.
       logical :: vdw_mbd_device = .true.
+      logical :: vdw_nl_device = .true.
+      integer :: vdw_nl_device_max_size = 100000
+      real(dp) :: vdw_nl_device_share = -1.d0
       integer :: vdw_mbd_device_min_pairs = 100000
       logical :: vdw_polynomial = .false.
       real(dp) :: poly_cut_xmin = 3.d0

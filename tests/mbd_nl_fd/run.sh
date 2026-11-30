@@ -62,9 +62,9 @@ fi
 pass=0
 fail=0
 
-# leg <name> <ranks>
+# leg <name> <ranks> [extra input line]
 leg() {
-  local name=$1 ranks=$2
+  local name=$1 ranks=$2 extra=${3:-}
   local dir=$WORK/$name
   printf '== %s ==\n' "$name"
 
@@ -81,6 +81,7 @@ vdw_nl_rcut = 8.0
 vdw_nl_buffer = 1.5
 vdw_nl_rcut_2b = 12.0
 vdw_nl_buffer_2b = 2.0
+$extra
 DECK
 
   if "$PYTHON" "$FD" "$dir" --bin "$BIN" --family vdw --scale 1.0 --ranks "$ranks" \
@@ -97,11 +98,16 @@ run_leg() {
   case $1 in
   serial) leg serial 1 ;;
   mpi3) leg mpi3 3 ;;
-  *) die "no such leg: $1 (have serial mpi3)" ;;
+  device) leg device 1 "$DEVICE_ALL" ;;
+  device_mpi3) leg device_mpi3 3 "$DEVICE_ALL" ;;
+  *) die "no such leg: $1 (have serial mpi3 device device_mpi3)" ;;
   esac
 }
 
-legs=${*:-serial mpi3}
+# every cluster on the device in a GPU build; a CPU build reads the keyword and solves on the host
+DEVICE_ALL="vdw_nl_device_share = 1.0"
+
+legs=${*:-serial mpi3 device device_mpi3}
 for l in $legs; do
   run_leg "$l"
 done

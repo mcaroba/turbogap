@@ -34,7 +34,7 @@ CC=nvcc -O3  -gencode arch=compute_80,code=sm_80 -x cu -std=c++17 -g -G -arch=sm
 # F90_OPTS= -O0 -g   -fPIC  -ffree-line-length-none -fallow-argument-mismatch  #-ffpe-trap=invalid,zero,overflow #-Wall -Wuninitialized
 F90_OPTS= -O3 -march=native  -fPIC  -ffree-line-length-none -fallow-argument-mismatch  #-ffpe-trap=invalid,zero,overflow #-Wall -Wuninitialized
 # -g -G
-# CUDA_OPTS= -O0 -g -G  -lcublas -gencode arch=compute_80,code=sm_80  --ptxas-options=-v  -DCUDA
+# CUDA_OPTS= -O0 -g -G  -lcublas -lcusolver -gencode arch=compute_80,code=sm_80  --ptxas-options=-v  -DCUDA
 CUDA_OPTS= -O3  -lcublas -gencode arch=compute_80,code=sm_80  --ptxas-options=-v  -DCUDA
 # gdwarf-4 needed for getting line information when sampling
 #F90_OPTS+= -gdwarf-4

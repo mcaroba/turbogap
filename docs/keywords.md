@@ -6,14 +6,14 @@ keyword in `src/read_files.f90` and regenerate with `make docs`.
 
 ## Contents
 
-**The input file** &mdash; 312 keywords
+**The input file** &mdash; 315 keywords
 
 - [General](#general) (60)
 - [Run control](#run-control) (20)
 - [Molecular dynamics](#molecular-dynamics) (23)
 - [Nested sampling](#nested-sampling) (6)
 - [Monte Carlo](#monte-carlo) (35)
-- [Van der Waals](#van-der-waals) (39)
+- [Van der Waals](#van-der-waals) (42)
 - [Electrostatics](#electrostatics) (11)
 - [Experimental data (MAD)](#experimental-data-mad) (55)
 - [Electronic stopping and EPH](#electronic-stopping-and-eph) (32)
@@ -246,6 +246,9 @@ Tkatchenko-Scheffler and many-body dispersion.
 | `vdw_nl_beta` | real | `0.81` |  | all | Range of the Fermi damping in MBD-NL, as a fraction of the sum of the two van der Waals radii. Fitted per functional: 0.81 for PBE, 0.83 for PBE0 and HSE (libMBD). | needs `vdw_type`; see `vdw_nl_a` |
 | `vdw_nl_buffer` | real | `1.5` | A | all | Width of the switch at the edge of each MBD-NL cluster: a member's coupling goes smoothly to zero from vdw_nl_rcut - vdw_nl_buffer to vdw_nl_rcut. | needs `vdw_type`; see `vdw_nl_rcut` |
 | `vdw_nl_buffer_2b` | real | `2.0` | A | all | Width of the switch that ends the MBD-NL pairwise tail at vdw_nl_rcut_2b. | needs `vdw_type`; see `vdw_nl_rcut_2b` |
+| `vdw_nl_device` | logical | `true` |  | all | GPU build: solve a share of the MBD-NL clusters on the device (cuSOLVER's batched eigensolver) while the host threads solve the rest, the share set by vdw_nl_device_share. The result is the host's to round-off. .false. keeps all of MBD-NL on the host. Ignored by the CPU build and by builds without cuSOLVER. | needs `vdw_type` |
+| `vdw_nl_device_max_size` | integer | `100000` |  | all | GPU build, with vdw_nl_device: the largest MBD-NL cluster matrix (3 x its atoms) the device may take; larger clusters stay on the host threads. | needs `vdw_type` |
+| `vdw_nl_device_share` | real | `-1.0` |  | all | GPU build, with vdw_nl_device: the fraction of the MBD-NL clusters solved on the device, the smallest first. Negative (the default) sets it every call to the device's fraction of the combined speed of device and host threads, from running estimates. On a GH200 the two are about equal at vdw_nl_rcut 7 A (cuSOLVER's batched eigensolver slows above 128 rows) and the device about 1.6 times faster at 6 A. 1 sends every cluster to the device. | needs `vdw_type` |
 | `vdw_nl_rcut` | real | `7.0` | A | all | Radius of the cluster each atom's MBD-NL energy is taken from. Against exact periodic MBD-NL on amorphous Ge2Sb2Te5, 7 A with the pairwise tail gives forces within 2 meV/A and pressure within 2 MPa; the energy is low by a near-constant 2.6 meV/atom (6 A: 5.8, 8 A: 0.9, 10 A: 0.5). Cost grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8 and 10 A. | needs `vdw_type`; see `vdw_nl_buffer`; see `vdw_nl_rcut_2b` |
 | `vdw_nl_rcut_2b` | real | `20.0` | A | all | Range of the second-order pairwise tail that MBD-NL adds for the coupling beyond the clusters. Sets the neighbour-list cutoff. | needs `vdw_type`; see `vdw_nl_buffer_2b`; see `vdw_nl_rcut` |
 | `vdw_omega_ref` | real | `1.3` | Ha | all | Reference characteristic excitation frequency of the oscillator model. | needs `vdw_type` |

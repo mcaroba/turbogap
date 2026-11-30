@@ -240,7 +240,7 @@ footer {
 <header class="masthead">
 <p class="eyebrow">TurboGAP &middot; keyword reference</p>
 <h1>Keywords</h1>
-<p class="lede">371 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
+<p class="lede">374 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
 </header>
 <nav class="rail" aria-label="Groups">
 <p class="railhead">the input file</p>
@@ -249,7 +249,7 @@ footer {
 <a href="#molecular-dynamics"><span>Molecular dynamics</span><span class="n">23</span></a>
 <a href="#nested-sampling"><span>Nested sampling</span><span class="n">6</span></a>
 <a href="#monte-carlo"><span>Monte Carlo</span><span class="n">35</span></a>
-<a href="#van-der-waals"><span>Van der Waals</span><span class="n">39</span></a>
+<a href="#van-der-waals"><span>Van der Waals</span><span class="n">42</span></a>
 <a href="#electrostatics"><span>Electrostatics</span><span class="n">11</span></a>
 <a href="#experimental-data-mad"><span>Experimental data (MAD)</span><span class="n">55</span></a>
 <a href="#electronic-stopping-and-eph"><span>Electronic stopping and EPH</span><span class="n">32</span></a>
@@ -1853,6 +1853,33 @@ footer {
 <td class="mo">all</td>
 <td class="de">Width of the switch that ends the MBD-NL pairwise tail at vdw_nl_rcut_2b.</td>
 <td class="dp"><span class="dep">needs <code>vdw_type</code></span><span class="dep">see <code>vdw_nl_rcut_2b</code></span></td>
+</tr>
+<tr data-h="vdw_nl_device gpu build: solve a share of the mbd-nl clusters on the device (cusolver&#x27;s batched eigensolver) while the host threads solve the rest, the share set by vdw_nl_device_share. the result is the host&#x27;s to round-off. .false. keeps all of mbd-nl on the host. ignored by the cpu build and by builds without cusolver." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_device</code></td>
+<td class="ty">logical</td>
+<td class="df"><code>true</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">GPU build: solve a share of the MBD-NL clusters on the device (cuSOLVER&#x27;s batched eigensolver) while the host threads solve the rest, the share set by vdw_nl_device_share. The result is the host&#x27;s to round-off. .false. keeps all of MBD-NL on the host. Ignored by the CPU build and by builds without cuSOLVER.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span></td>
+</tr>
+<tr data-h="vdw_nl_device_max_size gpu build, with vdw_nl_device: the largest mbd-nl cluster matrix (3 x its atoms) the device may take; larger clusters stay on the host threads." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_device_max_size</code></td>
+<td class="ty">integer</td>
+<td class="df"><code>100000</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">GPU build, with vdw_nl_device: the largest MBD-NL cluster matrix (3 x its atoms) the device may take; larger clusters stay on the host threads.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span></td>
+</tr>
+<tr data-h="vdw_nl_device_share gpu build, with vdw_nl_device: the fraction of the mbd-nl clusters solved on the device, the smallest first. negative (the default) sets it every call to the device&#x27;s fraction of the combined speed of device and host threads, from running estimates. on a gh200 the two are about equal at vdw_nl_rcut 7 a (cusolver&#x27;s batched eigensolver slows above 128 rows) and the device about 1.6 times faster at 6 a. 1 sends every cluster to the device." data-m="predict md mc soap ipi">
+<td class="kw"><code>vdw_nl_device_share</code></td>
+<td class="ty">real</td>
+<td class="df"><code>-1.0</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">GPU build, with vdw_nl_device: the fraction of the MBD-NL clusters solved on the device, the smallest first. Negative (the default) sets it every call to the device&#x27;s fraction of the combined speed of device and host threads, from running estimates. On a GH200 the two are about equal at vdw_nl_rcut 7 A (cuSOLVER&#x27;s batched eigensolver slows above 128 rows) and the device about 1.6 times faster at 6 A. 1 sends every cluster to the device.</td>
+<td class="dp"><span class="dep">needs <code>vdw_type</code></span></td>
 </tr>
 <tr data-h="vdw_nl_rcut radius of the cluster each atom&#x27;s mbd-nl energy is taken from. against exact periodic mbd-nl on amorphous ge2sb2te5, 7 a with the pairwise tail gives forces within 2 mev/a and pressure within 2 mpa; the energy is low by a near-constant 2.6 mev/atom (6 a: 5.8, 8 a: 0.9, 10 a: 0.5). cost grows as the cube of the atoms within it: 7200 atoms on 10 cores take 0.4, 1.0, 2.6 and 13 s per call at 6, 7, 8 and 10 a." data-m="predict md mc soap ipi">
 <td class="kw"><code>vdw_nl_rcut</code></td>

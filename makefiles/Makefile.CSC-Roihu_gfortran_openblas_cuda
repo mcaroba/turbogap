@@ -53,7 +53,7 @@ endif
 # stub is present on a login node -- linking against it is the normal way to
 # build for a device that is not attached to the machine doing the build.
 CUDA_LIB_PATH = "$(CUDA_HOME)/targets/sbsa-linux/lib"
-LIBS = -L$(CUDA_LIB_PATH) -L$(CUDA_LIB_PATH)/stubs -lopenblas -lcudart -lcuda -lcublas -lstdc++
+LIBS = -L$(CUDA_LIB_PATH) -L$(CUDA_LIB_PATH)/stubs -lopenblas -lcudart -lcuda -lcublas -lcusolver -lstdc++
 # A PROFILE=1 build's NVTX markers (src/nvtx.f90) call nvtxRangePushA and
 # nvtxRangePop, which this CUDA 12.6 still ships in libnvToolsExt.
 ifeq ($(PROFILE),1)

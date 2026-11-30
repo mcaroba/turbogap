@@ -1724,6 +1724,36 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_device                        [logical, default true]'
+         write (*, '(A)') '      GPU build: solve a share of the MBD-NL clusters on the device'
+         write (*, '(A)') '      (cuSOLVER''s batched eigensolver) while the host threads solve the'
+         write (*, '(A)') '      rest, the share set by vdw_nl_device_share. The result is the host''s'
+         write (*, '(A)') '      to round-off. .false. keeps all of MBD-NL on the host. Ignored by'
+         write (*, '(A)') '      the CPU build and by builds without cuSOLVER.'
+         write (*, '(A)') '      -> needs vdw_type'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_device_max_size               [integer, default 100000]'
+         write (*, '(A)') '      GPU build, with vdw_nl_device: the largest MBD-NL cluster matrix (3'
+         write (*, '(A)') '      x its atoms) the device may take; larger clusters stay on the host'
+         write (*, '(A)') '      threads.'
+         write (*, '(A)') '      -> needs vdw_type'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
+         write (*, '(A)') '  vdw_nl_device_share                  [real, default -1.0]'
+         write (*, '(A)') '      GPU build, with vdw_nl_device: the fraction of the MBD-NL clusters'
+         write (*, '(A)') '      solved on the device, the smallest first. Negative (the default)'
+         write (*, '(A)') '      sets it every call to the device''s fraction of the combined speed of'
+         write (*, '(A)') '      device and host threads, from running estimates. On a GH200 the two'
+         write (*, '(A)') '      are about equal at vdw_nl_rcut 7 A (cuSOLVER''s batched eigensolver'
+         write (*, '(A)') '      slows above 128 rows) and the device about 1.6 times faster at 6 A.'
+         write (*, '(A)') '      1 sends every cluster to the device.'
+         write (*, '(A)') '      -> needs vdw_type'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
          write (*, '(A)') '  vdw_nl_rcut                          [real, default 7.0, A]'
          write (*, '(A)') '      Radius of the cluster each atom''s MBD-NL energy is taken from.'
          write (*, '(A)') '      Against exact periodic MBD-NL on amorphous Ge2Sb2Te5, 7 A with the'

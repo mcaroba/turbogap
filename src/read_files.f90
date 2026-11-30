@@ -3899,6 +3899,38 @@ contains
          read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_mbd_device
          call check_iostatus(iostatus, keyword)
          if (rank == 0) call print_parameter("vdw_mbd_device", params%vdw_mbd_device)
+         !> @kw vdw_nl_device
+         !> GPU build: solve a share of the MBD-NL clusters on the device (cuSOLVER's batched eigensolver)
+         !> while the host threads solve the rest, the share set by vdw_nl_device_share. The result is the
+         !> host's to round-off. .false. keeps all of MBD-NL on the host. Ignored by the CPU build and by
+         !> builds without cuSOLVER.
+         !> @needs vdw_type
+      else if (keyword == "vdw_nl_device") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_device
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_device", params%vdw_nl_device)
+         !> @kw vdw_nl_device_max_size
+         !> GPU build, with vdw_nl_device: the largest MBD-NL cluster matrix (3 x its atoms) the device may
+         !> take; larger clusters stay on the host threads.
+         !> @needs vdw_type
+      else if (keyword == "vdw_nl_device_max_size") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_device_max_size
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_device_max_size", params%vdw_nl_device_max_size)
+         !> @kw vdw_nl_device_share
+         !> GPU build, with vdw_nl_device: the fraction of the MBD-NL clusters solved on the device, the
+         !> smallest first. Negative (the default) sets it every call to the device's fraction of the
+         !> combined speed of device and host threads, from running estimates. On a GH200 the two are about
+         !> equal at vdw_nl_rcut 7 A (cuSOLVER's batched eigensolver slows above 128 rows) and the device
+         !> about 1.6 times faster at 6 A. 1 sends every cluster to the device.
+         !> @needs vdw_type
+      else if (keyword == "vdw_nl_device_share") then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%vdw_nl_device_share
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("vdw_nl_device_share", params%vdw_nl_device_share)
          !> @kw vdw_mbd_device_min_pairs
          !> GPU build, with vdw_mbd_device: a site whose MBD cluster has fewer pairs than this runs on
          !> the host threads, where small clusters are faster. A dense solid has hundreds of

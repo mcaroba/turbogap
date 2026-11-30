@@ -38,6 +38,11 @@
 !
 ! Units: the cluster routine works in atomic units; mbd_nl_energies_and_forces takes Angstrom and eV, as the rest of
 ! TurboGAP, and converts.
+!
+! mbd_nl_energies_and_forces is three steps, public so that another solver can take some of the clusters:
+! mbd_nl_gather (every cluster into flat arrays), mbd_nl_solve (mbd_nl_cluster on host threads, for all centres or
+! a subset) and mbd_nl_scatter (into energies, forces, virial and dE/da, dE/dc, in list order). The GPU build hands
+! a share of the clusters to src/gpu/gap_mbd_nl.cu and takes its results with mbd_nl_take.
 module mbd_nl
 
    use kinds, only: dp
@@ -50,6 +55,36 @@ module mbd_nl
    public :: mbd_nl_energies_and_forces
    public :: mbd_nl_lp_forces
    public :: mbd_nl_tail
+   public :: mbd_nl_gather
+   public :: mbd_nl_solve
+   public :: mbd_nl_scatter
+   public :: mbd_nl_take
+
+!  Every centre's cluster, flat: members m_first(i) + 1 .. m_first(i) + n_mem(i) are centre i's neighbours within
+!  rcut, in list order, the centre first; slot_k is a member's entry in the neighbour list and site its atom. Atomic
+!  units. A solver fills energy (Hartree) and the gradients, and sets info(i) = 1 for a C that is not positive definite.
+   type, public :: mbd_nl_clusters_t
+      integer :: n_centres = 0
+      integer :: n_members = 0
+      logical :: do_gradients = .false.
+      integer, allocatable :: n_mem(:)
+      integer, allocatable :: m_first(:)
+      integer, allocatable :: info(:)
+      integer, allocatable :: slot_k(:)
+      integer, allocatable :: site(:)
+      real(dp), allocatable :: xm(:, :)
+      real(dp), allocatable :: alpha(:)
+      real(dp), allocatable :: c6(:)
+      real(dp), allocatable :: r_vdw(:)
+      real(dp), allocatable :: w(:)
+      real(dp), allocatable :: dw(:)
+      real(dp), allocatable :: energy(:)
+      real(dp), allocatable :: de_dx(:, :)
+      real(dp), allocatable :: de_dalpha(:)
+      real(dp), allocatable :: de_dc6(:)
+      real(dp), allocatable :: de_dr(:)
+      real(dp), allocatable :: de_dw(:)
+   end type mbd_nl_clusters_t
 
    real(dp), parameter :: bohr = 0.5291772105638411_dp
    real(dp), parameter :: hartree = 27.211386024367243_dp
@@ -302,169 +337,250 @@ contains
       real(dp), intent(inout) :: de_da(:)
       real(dp), intent(inout) :: de_dc(:)
       integer, intent(out) :: info
-      integer, allocatable :: k_first(:)
-      integer, allocatable :: centre_info(:)
-      real(dp), allocatable :: g_slot(:, :)
-      real(dp), allocatable :: da_slot(:)
-      real(dp), allocatable :: dc_slot(:)
-      real(dp) :: alpha_free_au(size(alpha_free))
-      real(dp) :: c6_free_au(size(c6_free))
-      real(dp) :: energy
-      real(dp) :: g(3)
-      integer :: n_sites
-      integer :: n_sites0
-      integer :: n_slots
-      integer :: i
-      integer :: k
-      integer :: k0
-      integer :: j2
-      integer :: p
-      integer :: q
+      type(mbd_nl_clusters_t) :: cl
 
-      n_sites = size(n_neigh)
-      n_sites0 = size(a)
-      alpha_free_au = alpha_free/bohr**3
-      c6_free_au = c6_free/(hartree*bohr**6)
-      allocate (k_first(n_sites))
-      allocate (centre_info(n_sites))
-      n_slots = 0
-      do i = 1, n_sites
-         k_first(i) = n_slots
-         n_slots = n_slots + n_neigh(i)
-      end do
-      allocate (g_slot(3, n_slots))
-      allocate (da_slot(n_slots))
-      allocate (dc_slot(n_slots))
-
-      !$omp parallel do default(shared) schedule(dynamic, 1) private(i, k0, energy)
-      do i = 1, n_sites
-         k0 = k_first(i)
-         call mbd_nl_centre(neighbors_list(k0 + 1:k0 + n_neigh(i)), neighbor_species(k0 + 1:k0 + n_neigh(i)), &
-                            rjs(k0 + 1:k0 + n_neigh(i)), xyz(:, k0 + 1:k0 + n_neigh(i)), a, c, alpha_free_au, &
-                            c6_free_au, rcut, buffer, beta, a_damp, do_forces, energy, &
-                            g_slot(:, k0 + 1:k0 + n_neigh(i)), da_slot(k0 + 1:k0 + n_neigh(i)), &
-                            dc_slot(k0 + 1:k0 + n_neigh(i)), centre_info(i))
-         energies(i) = energies(i) + energy
-      end do
-      !$omp end parallel do
-
-      info = 0
-      if (n_sites > 0) info = maxval(centre_info)
-      if (info /= 0 .or. .not. do_forces) return
-      do i = 1, n_sites
-         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
-            if (rjs(k) >= rcut) cycle
-            j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
-            g = g_slot(:, k)
-            forces(:, j2) = forces(:, j2) + g
-            do q = 1, 3
-               do p = 1, 3
-                  virial(p, q) = virial(p, q) + 0.5_dp*(g(p)*xyz(q, k) + g(q)*xyz(p, k))
-               end do
-            end do
-            de_da(j2) = de_da(j2) + da_slot(k)
-            de_dc(j2) = de_dc(j2) + dc_slot(k)
-         end do
-      end do
+      call mbd_nl_gather(n_neigh, neighbors_list, neighbor_species, rjs, xyz, a, c, alpha_free, c6_free, rcut, buffer, &
+                         do_forces, cl)
+      call mbd_nl_solve(cl, beta, a_damp)
+      call mbd_nl_scatter(cl, xyz, a, c, energies, forces, virial, de_da, de_dc, info)
    end subroutine mbd_nl_energies_and_forces
 
-!  One centre: its energy (eV) from the cluster of its neighbours within rcut (the centre is the first of them), and
-!  per neighbour slot the force at fixed a and c (eV/A) and the dE/da, dE/dc it owes that neighbour's site.
-!  alpha_free_au and c6_free_au are per species in atomic units.
-   subroutine mbd_nl_centre(neighbors_list, neighbor_species, rjs, xyz, a, c, alpha_free_au, c6_free_au, rcut, &
-                            buffer, beta, a_damp, do_forces, energy, g_slot, da_slot, dc_slot, info)
+!  Every centre's cluster from its neighbours within rcut (the centre is the first), flattened into cl in list order,
+!  with the outputs zeroed. info(i) = 2 when an a or c in centre i's cluster is not positive. Angstrom in, atomic units
+!  in cl.
+   subroutine mbd_nl_gather(n_neigh, neighbors_list, neighbor_species, rjs, xyz, a, c, alpha_free, c6_free, rcut, &
+                            buffer, do_gradients, cl)
+      integer, intent(in) :: n_neigh(:)
       integer, intent(in) :: neighbors_list(:)
       integer, intent(in) :: neighbor_species(:)
       real(dp), intent(in) :: rjs(:)
       real(dp), intent(in) :: xyz(:, :)
       real(dp), intent(in) :: a(:)
       real(dp), intent(in) :: c(:)
-      real(dp), intent(in) :: alpha_free_au(:)
-      real(dp), intent(in) :: c6_free_au(:)
+      real(dp), intent(in) :: alpha_free(:)
+      real(dp), intent(in) :: c6_free(:)
       real(dp), intent(in) :: rcut
       real(dp), intent(in) :: buffer
+      logical, intent(in) :: do_gradients
+      type(mbd_nl_clusters_t), intent(out) :: cl
+      integer, allocatable :: k_first(:)
+      real(dp) :: alpha_free_au(size(alpha_free))
+      real(dp) :: c6_free_au(size(c6_free))
+      integer :: n_sites
+      integer :: n_sites0
+      integer :: n_slots
+      integer :: i
+      integer :: k
+      integer :: m
+      integer :: j2
+      integer :: sp
+
+      n_sites = size(n_neigh)
+      n_sites0 = size(a)
+      alpha_free_au = alpha_free/bohr**3
+      c6_free_au = c6_free/(hartree*bohr**6)
+      cl%n_centres = n_sites
+      cl%do_gradients = do_gradients
+      allocate (k_first(n_sites))
+      allocate (cl%n_mem(n_sites))
+      allocate (cl%m_first(n_sites))
+      allocate (cl%info(n_sites))
+      allocate (cl%energy(n_sites))
+      n_slots = 0
+      do i = 1, n_sites
+         k_first(i) = n_slots
+         n_slots = n_slots + n_neigh(i)
+      end do
+      !$omp parallel do default(shared) private(i, k)
+      do i = 1, n_sites
+         cl%n_mem(i) = 0
+         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
+            if (rjs(k) < rcut) cl%n_mem(i) = cl%n_mem(i) + 1
+         end do
+      end do
+      !$omp end parallel do
+      cl%n_members = 0
+      do i = 1, n_sites
+         cl%m_first(i) = cl%n_members
+         cl%n_members = cl%n_members + cl%n_mem(i)
+      end do
+      allocate (cl%slot_k(cl%n_members))
+      allocate (cl%site(cl%n_members))
+      allocate (cl%xm(3, cl%n_members))
+      allocate (cl%alpha(cl%n_members))
+      allocate (cl%c6(cl%n_members))
+      allocate (cl%r_vdw(cl%n_members))
+      allocate (cl%w(cl%n_members))
+      allocate (cl%dw(cl%n_members))
+      allocate (cl%de_dx(3, cl%n_members))
+      allocate (cl%de_dalpha(cl%n_members))
+      allocate (cl%de_dc6(cl%n_members))
+      allocate (cl%de_dr(cl%n_members))
+      allocate (cl%de_dw(cl%n_members))
+
+      !$omp parallel do default(shared) private(i, k, m, j2, sp)
+      do i = 1, n_sites
+         cl%info(i) = 0
+         cl%energy(i) = 0.0_dp
+         m = cl%m_first(i)
+         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
+            if (rjs(k) >= rcut) cycle
+            m = m + 1
+            j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
+            sp = neighbor_species(k)
+            cl%slot_k(m) = k
+            cl%site(m) = j2
+            cl%xm(:, m) = xyz(:, k)/bohr
+            if (a(j2) <= 0.0_dp .or. c(j2) <= 0.0_dp) then
+               cl%info(i) = 2
+               cl%alpha(m) = 0.0_dp
+               cl%c6(m) = 0.0_dp
+               cl%r_vdw(m) = 0.0_dp
+            else
+               cl%alpha(m) = alpha_free_au(sp)*a(j2)
+               cl%c6(m) = c6_free_au(sp)*c(j2)
+               cl%r_vdw(m) = 2.5_dp*alpha_free_au(sp)**(1.0_dp/7.0_dp)*a(j2)**(1.0_dp/3.0_dp)
+            end if
+            call mbd_nl_switch(rjs(k)/bohr, rcut/bohr, buffer/bohr, cl%w(m), cl%dw(m))
+         end do
+      end do
+      !$omp end parallel do
+   end subroutine mbd_nl_gather
+
+!  Solves the clusters of cl on host threads: every centre, or only those with todo(i). Skips centres whose info is
+!  already set.
+   subroutine mbd_nl_solve(cl, beta, a_damp, todo)
+      type(mbd_nl_clusters_t), intent(inout) :: cl
       real(dp), intent(in) :: beta
       real(dp), intent(in) :: a_damp
-      logical, intent(in) :: do_forces
-      real(dp), intent(out) :: energy
-      real(dp), intent(inout) :: g_slot(:, :)
-      real(dp), intent(inout) :: da_slot(:)
-      real(dp), intent(inout) :: dc_slot(:)
+      logical, intent(in), optional :: todo(:)
+      integer :: i
+      integer :: m0
+      integer :: m1
+
+      !$omp parallel do default(shared) schedule(dynamic, 1) private(i, m0, m1)
+      do i = 1, cl%n_centres
+         if (cl%info(i) /= 0) cycle
+         if (present(todo)) then
+            if (.not. todo(i)) cycle
+         end if
+         m0 = cl%m_first(i) + 1
+         m1 = cl%m_first(i) + cl%n_mem(i)
+         call mbd_nl_cluster(cl%xm(:, m0:m1), cl%alpha(m0:m1), cl%c6(m0:m1), cl%r_vdw(m0:m1), cl%w(m0:m1), beta, &
+                             a_damp, cl%do_gradients, cl%energy(i), cl%de_dx(:, m0:m1), cl%de_dalpha(m0:m1), &
+                             cl%de_dc6(m0:m1), cl%de_dr(m0:m1), cl%de_dw(m0:m1), cl%info(i))
+      end do
+      !$omp end parallel do
+   end subroutine mbd_nl_solve
+
+!  Takes another solver's results (full length, in cl's layout) for the centres with taken(i).
+   subroutine mbd_nl_take(cl, taken, energy, info, de_dx, de_dalpha, de_dc6, de_dr, de_dw)
+      type(mbd_nl_clusters_t), intent(inout) :: cl
+      logical, intent(in) :: taken(:)
+      real(dp), intent(in) :: energy(:)
+      integer, intent(in) :: info(:)
+      real(dp), intent(in) :: de_dx(:, :)
+      real(dp), intent(in) :: de_dalpha(:)
+      real(dp), intent(in) :: de_dc6(:)
+      real(dp), intent(in) :: de_dr(:)
+      real(dp), intent(in) :: de_dw(:)
+      integer :: i
+      integer :: m0
+      integer :: m1
+
+      !$omp parallel do default(shared) private(i, m0, m1)
+      do i = 1, cl%n_centres
+         if (.not. taken(i)) cycle
+         cl%energy(i) = energy(i)
+         cl%info(i) = info(i)
+         if (.not. cl%do_gradients) cycle
+         m0 = cl%m_first(i) + 1
+         m1 = cl%m_first(i) + cl%n_mem(i)
+         cl%de_dx(:, m0:m1) = de_dx(:, m0:m1)
+         cl%de_dalpha(m0:m1) = de_dalpha(m0:m1)
+         cl%de_dc6(m0:m1) = de_dc6(m0:m1)
+         cl%de_dr(m0:m1) = de_dr(m0:m1)
+         cl%de_dw(m0:m1) = de_dw(m0:m1)
+      end do
+      !$omp end parallel do
+   end subroutine mbd_nl_take
+
+!  The solved clusters into energies (eV) and, if cl was gathered with gradients, forces and virial at fixed a and c
+!  (eV/A, eV) and dE/da, dE/dc (eV). Each member's terms go to a slot (threads over centres) and the slots are summed
+!  into atoms in list order. info is the largest of the centres'.
+   subroutine mbd_nl_scatter(cl, xyz, a, c, energies, forces, virial, de_da, de_dc, info)
+      type(mbd_nl_clusters_t), intent(inout) :: cl
+      real(dp), intent(in) :: xyz(:, :)
+      real(dp), intent(in) :: a(:)
+      real(dp), intent(in) :: c(:)
+      real(dp), intent(inout) :: energies(:)
+      real(dp), intent(inout) :: forces(:, :)
+      real(dp), intent(inout) :: virial(3, 3)
+      real(dp), intent(inout) :: de_da(:)
+      real(dp), intent(inout) :: de_dc(:)
       integer, intent(out) :: info
-      integer, allocatable :: members(:)
-      integer, allocatable :: sites(:)
-      real(dp), allocatable :: xm(:, :)
-      real(dp), allocatable :: alpha(:)
-      real(dp), allocatable :: c6(:)
-      real(dp), allocatable :: r_vdw(:)
-      real(dp), allocatable :: w(:)
-      real(dp), allocatable :: dw(:)
-      real(dp), allocatable :: de_dx(:, :)
-      real(dp), allocatable :: de_dalpha(:)
-      real(dp), allocatable :: de_dc6(:)
-      real(dp), allocatable :: de_dr(:)
-      real(dp), allocatable :: de_dw(:)
+      real(dp), allocatable :: g_slot(:, :)
+      real(dp), allocatable :: da_slot(:)
+      real(dp), allocatable :: dc_slot(:)
       real(dp) :: g(3)
       real(dp) :: wsum(3)
-      integer :: n_sites0
-      integer :: nm
+      integer :: i
       integer :: j
       integer :: j2
       integer :: k
-      integer :: sp
+      integer :: m
+      integer :: m0
+      integer :: p
+      integer :: q
 
       info = 0
-      energy = 0.0_dp
-      n_sites0 = size(a)
-      allocate (members(size(rjs)))
-      nm = 0
-      do k = 1, size(rjs)
-         if (rjs(k) < rcut) then
-            nm = nm + 1
-            members(nm) = k
-         end if
-      end do
-      allocate (sites(nm), xm(3, nm), alpha(nm), c6(nm), r_vdw(nm), w(nm), dw(nm))
-      allocate (de_dx(3, nm), de_dalpha(nm), de_dc6(nm), de_dr(nm), de_dw(nm))
-      do j = 1, nm
-         k = members(j)
-         j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
-         sp = neighbor_species(k)
-         if (a(j2) <= 0.0_dp .or. c(j2) <= 0.0_dp) then
-            info = 2
-            return
-         end if
-         sites(j) = j2
-         xm(:, j) = xyz(:, k)/bohr
-         alpha(j) = alpha_free_au(sp)*a(j2)
-         c6(j) = c6_free_au(sp)*c(j2)
-         r_vdw(j) = 2.5_dp*alpha_free_au(sp)**(1.0_dp/7.0_dp)*a(j2)**(1.0_dp/3.0_dp)
-         call mbd_nl_switch(rjs(k)/bohr, rcut/bohr, buffer/bohr, w(j), dw(j))
-      end do
-
-      call mbd_nl_cluster(xm, alpha, c6, r_vdw, w, beta, a_damp, do_forces, energy, de_dx, de_dalpha, de_dc6, &
-                          de_dr, de_dw, info)
+      if (cl%n_centres > 0) info = maxval(cl%info)
       if (info /= 0) return
-      energy = energy*hartree
-      if (.not. do_forces) return
+      do i = 1, cl%n_centres
+         energies(i) = energies(i) + cl%energy(i)*hartree
+      end do
+      if (.not. cl%do_gradients) return
 
-!     the weights move with |x_j - x_centre|
-      wsum = 0.0_dp
-      do j = 2, nm
-         g = de_dw(j)*dw(j)*xm(:, j)/sqrt(sum(xm(:, j)**2))
-         de_dx(:, j) = de_dx(:, j) + g
-         wsum = wsum + g
+      allocate (g_slot(3, cl%n_members))
+      allocate (da_slot(cl%n_members))
+      allocate (dc_slot(cl%n_members))
+      !$omp parallel do default(shared) private(i, j, j2, m, m0, g, wsum)
+      do i = 1, cl%n_centres
+         m0 = cl%m_first(i)
+!        the weights move with |x_j - x_centre|
+         wsum = 0.0_dp
+         do j = 2, cl%n_mem(i)
+            m = m0 + j
+            g = cl%de_dw(m)*cl%dw(m)*cl%xm(:, m)/sqrt(sum(cl%xm(:, m)**2))
+            cl%de_dx(:, m) = cl%de_dx(:, m) + g
+            wsum = wsum + g
+         end do
+         cl%de_dx(:, m0 + 1) = cl%de_dx(:, m0 + 1) - wsum
+         do j = 1, cl%n_mem(i)
+            m = m0 + j
+            j2 = cl%site(m)
+            g_slot(:, m) = -cl%de_dx(:, m)*hartree/bohr
+!           alpha = alpha_free a, R_vdw = 2.5 alpha_free^(1/7) a^(1/3), C6 = C6_free c
+            da_slot(m) = hartree*(cl%de_dalpha(m)*cl%alpha(m) + cl%de_dr(m)*cl%r_vdw(m)/3.0_dp)/a(j2)
+            dc_slot(m) = hartree*cl%de_dc6(m)*cl%c6(m)/c(j2)
+         end do
       end do
-      de_dx(:, 1) = de_dx(:, 1) - wsum
-      do j = 1, nm
-         k = members(j)
-         j2 = sites(j)
-         g_slot(:, k) = -de_dx(:, j)*hartree/bohr
-!        alpha = alpha_free a, R_vdw = 2.5 alpha_free^(1/7) a^(1/3), C6 = C6_free c
-         da_slot(k) = hartree*(de_dalpha(j)*alpha(j) + de_dr(j)*r_vdw(j)/3.0_dp)/a(j2)
-         dc_slot(k) = hartree*de_dc6(j)*c6(j)/c(j2)
+      !$omp end parallel do
+
+      do m = 1, cl%n_members
+         k = cl%slot_k(m)
+         j2 = cl%site(m)
+         g = g_slot(:, m)
+         forces(:, j2) = forces(:, j2) + g
+         do q = 1, 3
+            do p = 1, 3
+               virial(p, q) = virial(p, q) + 0.5_dp*(g(p)*xyz(q, k) + g(q)*xyz(p, k))
+            end do
+         end do
+         de_da(j2) = de_da(j2) + da_slot(m)
+         de_dc(j2) = de_dc(j2) + dc_slot(m)
       end do
-   end subroutine mbd_nl_centre
+   end subroutine mbd_nl_scatter
 
 !  Forces and virial from the dependence of a and c on the positions: F_l -= dE/da_i da_i/dr_l + dE/dc_i dc_i/dr_l
 !  over the centres i of this slice and their neighbours l. de_da and de_dc are the totals over all clusters and
@@ -480,29 +596,72 @@ contains
       integer, intent(in) :: i_beg
       real(dp), intent(inout) :: forces(:, :)
       real(dp), intent(inout) :: virial(3, 3)
+      integer, allocatable :: k_first(:)
+      integer, allocatable :: n_live(:)
+      integer, allocatable :: l_first(:)
+      integer, allocatable :: live_k(:)
+      real(dp), allocatable :: live_g(:, :)
       real(dp) :: g(3)
+      integer :: n_sites
       integer :: n_sites0
+      integer :: n_slots
+      integer :: n_lives
       integer :: i
       integer :: i_site
       integer :: k
-      integer :: kk
+      integer :: l
       integer :: j2
       integer :: p
       integer :: q
 
+      n_sites = size(n_neigh)
       n_sites0 = size(de_da)
-      k = 0
-      do i = 1, size(n_neigh)
+      allocate (k_first(n_sites))
+      allocate (n_live(n_sites))
+      allocate (l_first(n_sites))
+      n_slots = 0
+      do i = 1, n_sites
+         k_first(i) = n_slots
+         n_slots = n_slots + n_neigh(i)
+      end do
+!     the derivatives vanish beyond the ratio models' cutoff, which is most of the vdW list: keep the rest, in order
+      !$omp parallel do default(shared) private(i, k)
+      do i = 1, n_sites
+         n_live(i) = 0
+         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
+            if (any(a_der(:, k) /= 0.0_dp) .or. any(c_der(:, k) /= 0.0_dp)) n_live(i) = n_live(i) + 1
+         end do
+      end do
+      !$omp end parallel do
+      n_lives = 0
+      do i = 1, n_sites
+         l_first(i) = n_lives
+         n_lives = n_lives + n_live(i)
+      end do
+      allocate (live_k(n_lives))
+      allocate (live_g(3, n_lives))
+      !$omp parallel do default(shared) private(i, i_site, k, l)
+      do i = 1, n_sites
          i_site = i_beg + i - 1
-         do kk = 1, n_neigh(i)
-            k = k + 1
-            j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
-            g = -de_da(i_site)*a_der(:, k) - de_dc(i_site)*c_der(:, k)
-            forces(:, j2) = forces(:, j2) + g
-            do q = 1, 3
-               do p = 1, 3
-                  virial(p, q) = virial(p, q) + 0.5_dp*(g(p)*xyz(q, k) + g(q)*xyz(p, k))
-               end do
+         l = l_first(i)
+         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
+            if (any(a_der(:, k) /= 0.0_dp) .or. any(c_der(:, k) /= 0.0_dp)) then
+               l = l + 1
+               live_k(l) = k
+               live_g(:, l) = -de_da(i_site)*a_der(:, k) - de_dc(i_site)*c_der(:, k)
+            end if
+         end do
+      end do
+      !$omp end parallel do
+
+      do l = 1, n_lives
+         k = live_k(l)
+         j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
+         g = live_g(:, l)
+         forces(:, j2) = forces(:, j2) + g
+         do q = 1, 3
+            do p = 1, 3
+               virial(p, q) = virial(p, q) + 0.5_dp*(g(p)*xyz(q, k) + g(q)*xyz(p, k))
             end do
          end do
       end do
@@ -510,7 +669,10 @@ contains
 
 !  Second-order pair energy beyond the clusters (see the header), for the centres i of this slice, with forces, virial
 !  and dE/da, dE/dc at fixed a and c added like mbd_nl_energies_and_forces. Each ordered pair carries half the pair
-!  energy, so every pair is counted once over all centres. Angstrom and eV.
+!  energy, so every pair is counted once over all centres. The list is full and the pair term symmetric in i and j,
+!  so the pair (j, i) in j's list gives i what (i, j) gives j: each centre takes twice its own share of the force,
+!  dE/da and dE/dc and writes nothing to its neighbours, and the centres run on threads. The virial is a sum over
+!  ordered pairs already. Angstrom and eV.
    subroutine mbd_nl_tail(n_neigh, neighbors_list, neighbor_species, rjs, xyz, a, c, alpha_free, c6_free, rcut, &
                           buffer, rcut_2b, buffer_2b, beta, a_damp, i_beg, do_forces, energies, forces, virial, de_da, &
                           de_dc)
@@ -558,29 +720,51 @@ contains
       real(dp) :: de_dc6
       real(dp) :: de_ds
       real(dp) :: g(3)
+      real(dp) :: e_sum
+      real(dp) :: f_sum(3)
+      real(dp) :: da_sum
+      real(dp) :: dc_sum
+      real(dp), allocatable :: vir_centre(:, :, :)
+      integer, allocatable :: k_first(:)
+      integer :: n_sites
       integer :: n_sites0
+      integer :: n_slots
       integer :: i
       integer :: i_site
       integer :: k
-      integer :: kk
       integer :: j2
       integer :: sp_i
       integer :: sp_j
       integer :: p
       integer :: p2
 
+      n_sites = size(n_neigh)
       n_sites0 = size(a)
       alpha_free_au = alpha_free/bohr**3
       c6_free_au = c6_free/(hartree*bohr**6)
-      k = 0
-      do i = 1, size(n_neigh)
+      allocate (k_first(n_sites))
+      allocate (vir_centre(3, 3, n_sites))
+      n_slots = 0
+      do i = 1, n_sites
+         k_first(i) = n_slots
+         n_slots = n_slots + n_neigh(i)
+      end do
+
+      !$omp parallel do default(shared) schedule(dynamic, 16) &
+      !$omp private(i, i_site, k, j2, sp_i, sp_j, p, p2, alpha_i, alpha_j, omega_i, omega_j, r_i, r_j, c6ij, r, s_vdw, &
+      !$omp f, w, dw, s, ds, q, e, de_dr, de_dc6, de_ds, g, e_sum, f_sum, da_sum, dc_sum)
+      do i = 1, n_sites
          i_site = i_beg + i - 1
-         sp_i = neighbor_species(k + 1)
+         sp_i = neighbor_species(k_first(i) + 1)
          alpha_i = alpha_free_au(sp_i)*a(i_site)
          omega_i = 4.0_dp*c6_free_au(sp_i)*c(i_site)/(3.0_dp*alpha_i**2)
          r_i = 2.5_dp*alpha_free_au(sp_i)**(1.0_dp/7.0_dp)*a(i_site)**(1.0_dp/3.0_dp)
-         do kk = 1, n_neigh(i)
-            k = k + 1
+         e_sum = 0.0_dp
+         f_sum = 0.0_dp
+         da_sum = 0.0_dp
+         dc_sum = 0.0_dp
+         vir_centre(:, :, i) = 0.0_dp
+         do k = k_first(i) + 1, k_first(i) + n_neigh(i)
             if (rjs(k) <= rcut - buffer .or. rjs(k) >= rcut_2b) cycle
             j2 = modulo(neighbors_list(k) - 1, n_sites0) + 1
             sp_j = neighbor_species(k)
@@ -595,30 +779,38 @@ contains
             call mbd_nl_switch(r, rcut_2b/bohr, buffer_2b/bohr, s, ds)
             q = f**2*(1.0_dp - w**2)*s/r**6
             e = -0.5_dp*c6ij*q
-            energies(i) = energies(i) + e*hartree
+            e_sum = e_sum + e*hartree
             if (.not. do_forces) cycle
 !           d/dr of f^2 (1 - w^2) s / r^6
             de_dr = -0.5_dp*c6ij*(2.0_dp*f*a_damp/s_vdw*f*(1.0_dp - f)*(1.0_dp - w**2)*s/r**6 &
                                   - f**2*2.0_dp*w*dw*s/r**6 + f**2*(1.0_dp - w**2)*ds/r**6 &
                                   - 6.0_dp*q/r)
             g = -de_dr*xyz(:, k)/rjs(k)*hartree/bohr
-            forces(:, j2) = forces(:, j2) + g
-            forces(:, i_site) = forces(:, i_site) - g
+            f_sum = f_sum - 2.0_dp*g
             do p2 = 1, 3
                do p = 1, 3
-                  virial(p, p2) = virial(p, p2) + 0.5_dp*(g(p)*xyz(p2, k) + g(p2)*xyz(p, k))
+                  vir_centre(p, p2, i) = vir_centre(p, p2, i) + 0.5_dp*(g(p)*xyz(p2, k) + g(p2)*xyz(p, k))
                end do
             end do
 !           parameters: C6_ij through alpha and omega, f through R_vdw = 2.5 alpha_free^(1/7) a^(1/3)
             de_dc6 = -0.5_dp*q
             de_ds = -0.5_dp*c6ij*2.0_dp*f*(-a_damp*r/s_vdw**2*f*(1.0_dp - f))*(1.0_dp - w**2)*s/r**6*beta
-            de_da(i_site) = de_da(i_site) + hartree*(de_dc6*c6ij*(1.0_dp - 2.0_dp*omega_j/(omega_i + omega_j)) &
-                                                     + de_ds*r_i/3.0_dp)/a(i_site)
-            de_da(j2) = de_da(j2) + hartree*(de_dc6*c6ij*(1.0_dp - 2.0_dp*omega_i/(omega_i + omega_j)) &
-                                             + de_ds*r_j/3.0_dp)/a(j2)
-            de_dc(i_site) = de_dc(i_site) + hartree*de_dc6*c6ij*omega_j/(omega_i + omega_j)/c(i_site)
-            de_dc(j2) = de_dc(j2) + hartree*de_dc6*c6ij*omega_i/(omega_i + omega_j)/c(j2)
+            da_sum = da_sum + 2.0_dp*hartree*(de_dc6*c6ij*(1.0_dp - 2.0_dp*omega_j/(omega_i + omega_j)) &
+                                              + de_ds*r_i/3.0_dp)/a(i_site)
+            dc_sum = dc_sum + 2.0_dp*hartree*de_dc6*c6ij*omega_j/(omega_i + omega_j)/c(i_site)
          end do
+         energies(i) = energies(i) + e_sum
+         if (do_forces) then
+            forces(:, i_site) = forces(:, i_site) + f_sum
+            de_da(i_site) = de_da(i_site) + da_sum
+            de_dc(i_site) = de_dc(i_site) + dc_sum
+         end if
+      end do
+      !$omp end parallel do
+
+      if (.not. do_forces) return
+      do i = 1, n_sites
+         virial = virial + vir_centre(:, :, i)
       end do
    end subroutine mbd_nl_tail
 

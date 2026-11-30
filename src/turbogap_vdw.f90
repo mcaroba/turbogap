@@ -24,7 +24,8 @@ module turbogap_vdw
    use vdw
    use misc
    use turbogap_comm, only: comm_t, comm_bcast, comm_sum_all
-   use mbd_nl, only: mbd_nl_energies_and_forces, mbd_nl_tail, mbd_nl_lp_forces
+   use mbd_nl, only: mbd_nl_clusters_t, mbd_nl_gather, mbd_nl_solve, mbd_nl_scatter, mbd_nl_take, mbd_nl_tail, &
+                     mbd_nl_lp_forces
    use error, only: turbogap_abort
    use turbogap_structure, only: state_t
    use turbogap_results, only: results_t
@@ -61,6 +62,11 @@ module turbogap_vdw
       real(dp) :: this_virial_vdw_corr(1:3, 1:3) = 0.d0
       real(dp) :: virial_vdw_corr(1:3, 1:3) = 0.d0
    end type vdw_state
+
+!  MBD-NL on the device and the host threads at once (GPU build): clusters per second of each, running estimates that
+!  set the device's share when vdw_nl_device_share is negative.
+   real(dp) :: mbd_nl_rate_device = 0.0_dp
+   real(dp) :: mbd_nl_rate_host = 0.0_dp
 
 contains
 
@@ -740,6 +746,8 @@ contains
       type(times_t), intent(inout) :: time
       real(dp), allocatable :: de_da(:)
       real(dp), allocatable :: de_dc(:)
+      type(mbd_nl_clusters_t) :: cl
+      logical :: device
       integer :: info
 
       if (.not. (params%vdw_type == "mbd-nl" .and. params%do_prediction)) return
@@ -766,12 +774,22 @@ contains
       de_da = 0.d0
       de_dc = 0.d0
 
-      call mbd_nl_energies_and_forces(n_neigh(i_beg:i_end), neighbors_list(j_beg:j_end), neighbor_species(j_beg:j_end), &
-                                      rjs(j_beg:j_end), xyz(1:3, j_beg:j_end), local_properties(1:n_sites, lp_index(1)), &
-                                      local_properties(1:n_sites, lp_index(2)), params%vdw_alpha0_ref, params%vdw_c6_ref, &
-                                      params%vdw_nl_rcut, params%vdw_nl_buffer, params%vdw_nl_beta, params%vdw_nl_a, &
-                                      params%do_forces, this_energies_vdw(i_beg:i_end), this_forces_vdw, &
-                                      this_virial_vdw, de_da, de_dc, info)
+      call mbd_nl_gather(n_neigh(i_beg:i_end), neighbors_list(j_beg:j_end), neighbor_species(j_beg:j_end), &
+                         rjs(j_beg:j_end), xyz(1:3, j_beg:j_end), local_properties(1:n_sites, lp_index(1)), &
+                         local_properties(1:n_sites, lp_index(2)), params%vdw_alpha0_ref, params%vdw_c6_ref, &
+                         params%vdw_nl_rcut, params%vdw_nl_buffer, params%do_forces, cl)
+      device = .false.
+#ifdef _GPU
+      device = params%vdw_nl_device .and. mbd_nl_device_available()
+#endif
+      if (device) then
+         call solve_mbd_nl_device(params, cl)
+      else
+         call mbd_nl_solve(cl, params%vdw_nl_beta, params%vdw_nl_a)
+      end if
+      call mbd_nl_scatter(cl, xyz(1:3, j_beg:j_end), local_properties(1:n_sites, lp_index(1)), &
+                          local_properties(1:n_sites, lp_index(2)), this_energies_vdw(i_beg:i_end), this_forces_vdw, &
+                          this_virial_vdw, de_da, de_dc, info)
       if (info == 1) then
          write (*, *) 'ERROR: MBD-NL: the MBD matrix of a cluster is not positive definite (polarization catastrophe).'
          call turbogap_abort()
@@ -798,6 +816,135 @@ contains
       end if
       call time_end(time%vdw, "vdw")
    end subroutine compute_mbd_nl
+
+!  GPU build: a share of the clusters, the smallest first, goes to the device, which works through them while the host
+!  threads solve the rest; the device's results are then taken into cl. The share is vdw_nl_device_share or, when that
+!  is negative, the device's fraction of the combined speed, from running estimates of both.
+   subroutine solve_mbd_nl_device(params, cl)
+#ifdef _GPU
+      use iso_c_binding, only: c_int
+      use iso_c_binding, only: c_double
+      use F_B_C, only: mbd_nl_gpu_launch, mbd_nl_gpu_wait
+#endif
+      type(input_parameters), intent(in) :: params
+      type(mbd_nl_clusters_t), intent(inout) :: cl
+#ifdef _GPU
+      logical, allocatable :: on_device(:)
+      integer(c_int), allocatable :: todo(:)
+      real(dp), allocatable :: energy(:)
+      integer(c_int), allocatable :: info(:)
+      real(dp), allocatable :: de_dx(:, :)
+      real(dp), allocatable :: de_dalpha(:)
+      real(dp), allocatable :: de_dc6(:)
+      real(dp), allocatable :: de_dr(:)
+      real(dp), allocatable :: de_dw(:)
+      real(c_double) :: device_seconds
+      real(dp) :: share
+      real(dp) :: host_seconds
+      integer(8) :: t0
+      integer(8) :: t1
+      integer(8) :: clock_rate
+      integer :: n_live
+      integer :: n_device
+      integer :: n_host
+
+      n_live = count(cl%info == 0)
+      if (params%vdw_nl_device_share >= 0.0_dp) then
+         share = min(params%vdw_nl_device_share, 1.0_dp)
+      else if (mbd_nl_rate_device > 0.0_dp .and. mbd_nl_rate_host > 0.0_dp) then
+         share = mbd_nl_rate_device/(mbd_nl_rate_device + mbd_nl_rate_host)
+      else
+         share = 0.5_dp
+      end if
+      allocate (on_device(cl%n_centres))
+      call pick_smallest(cl%n_mem, cl%info == 0 .and. 3*cl%n_mem <= params%vdw_nl_device_max_size, nint(share*n_live), &
+                         on_device)
+      n_device = count(on_device)
+      n_host = n_live - n_device
+      allocate (todo(cl%n_centres))
+      todo = merge(1, 0, on_device)
+      call mbd_nl_gpu_launch(cl%n_centres, cl%n_members, cl%n_mem, cl%m_first, todo, cl%xm, cl%alpha, cl%c6, cl%r_vdw, &
+                             cl%w, params%vdw_nl_beta, params%vdw_nl_a, merge(1, 0, cl%do_gradients))
+      call system_clock(t0, clock_rate)
+      call mbd_nl_solve(cl, params%vdw_nl_beta, params%vdw_nl_a,.not. on_device)
+      call system_clock(t1)
+      host_seconds = real(t1 - t0, dp)/real(clock_rate, dp)
+      allocate (energy(cl%n_centres))
+      allocate (info(cl%n_centres))
+      allocate (de_dx(3, cl%n_members))
+      allocate (de_dalpha(cl%n_members))
+      allocate (de_dc6(cl%n_members))
+      allocate (de_dr(cl%n_members))
+      allocate (de_dw(cl%n_members))
+      call mbd_nl_gpu_wait(energy, info, de_dx, de_dalpha, de_dc6, de_dr, de_dw, device_seconds)
+      call mbd_nl_take(cl, on_device, energy, info, de_dx, de_dalpha, de_dc6, de_dr, de_dw)
+      if (params%vdw_nl_device_share < 0.0_dp) then
+         if (n_device > 0 .and. device_seconds > 0.0_dp) call running_rate(mbd_nl_rate_device, n_device/device_seconds)
+         if (n_host > 0 .and. host_seconds > 0.0_dp) call running_rate(mbd_nl_rate_host, n_host/host_seconds)
+      end if
+#else
+      call mbd_nl_solve(cl, params%vdw_nl_beta, params%vdw_nl_a)
+#endif
+   end subroutine solve_mbd_nl_device
+
+!  chosen: n_target of the eligible centres, those with the fewest members first, ties in index order.
+   subroutine pick_smallest(n_mem, eligible, n_target, chosen)
+      integer, intent(in) :: n_mem(:)
+      logical, intent(in) :: eligible(:)
+      integer, intent(in) :: n_target
+      logical, intent(out) :: chosen(:)
+      integer, allocatable :: count_of(:)
+      integer :: i
+      integer :: s
+      integer :: taken
+      integer :: size_cut
+      integer :: left
+
+      chosen = .false.
+      if (n_target <= 0 .or. .not. any(eligible)) return
+      allocate (count_of(maxval(n_mem, mask=eligible)))
+      count_of = 0
+      do i = 1, size(n_mem)
+         if (eligible(i)) count_of(n_mem(i)) = count_of(n_mem(i)) + 1
+      end do
+      taken = 0
+      size_cut = 0
+      do s = 1, size(count_of)
+         if (taken + count_of(s) > n_target) exit
+         taken = taken + count_of(s)
+         size_cut = s
+      end do
+      left = n_target - taken
+      do i = 1, size(n_mem)
+         if (.not. eligible(i)) cycle
+         if (n_mem(i) <= size_cut) then
+            chosen(i) = .true.
+         else if (n_mem(i) == size_cut + 1 .and. left > 0) then
+            chosen(i) = .true.
+            left = left - 1
+         end if
+      end do
+   end subroutine pick_smallest
+
+   subroutine running_rate(rate, measured)
+      real(dp), intent(inout) :: rate
+      real(dp), intent(in) :: measured
+
+      if (rate <= 0.0_dp) then
+         rate = measured
+      else
+         rate = 0.5_dp*(rate + measured)
+      end if
+   end subroutine running_rate
+
+   logical function mbd_nl_device_available()
+#ifdef _GPU
+      use F_B_C, only: mbd_nl_gpu_available
+      mbd_nl_device_available = mbd_nl_gpu_available() == 1
+#else
+      mbd_nl_device_available = .false.
+#endif
+   end function mbd_nl_device_available
 
 !  The ts+mbd scaling factors: from mbd_ts_scaling.dat when rank 0 finds one,
 !  otherwise 1, on the first step or outside MD.

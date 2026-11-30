@@ -1490,6 +1490,43 @@ MODULE F_B_C
          real(c_double), intent(inout) :: dt_lr_sym(*)
       end subroutine mbd_gpu_force
 
+!     MBD-NL (gap_mbd_nl.cu): the clusters of mbd_nl_clusters_t on the device, queued by launch, collected by wait.
+      function mbd_nl_gpu_available() bind(C, name="mbd_nl_gpu_available")
+         use iso_c_binding
+         integer(c_int) :: mbd_nl_gpu_available
+      end function mbd_nl_gpu_available
+
+      subroutine mbd_nl_gpu_launch(n_centres, n_members, n_mem, m_first, todo, xm, alpha, c6, r_vdw, w, beta, a_damp, &
+                                   do_gradients) bind(C, name="mbd_nl_gpu_launch")
+         use iso_c_binding
+         integer(c_int), value :: n_centres
+         integer(c_int), value :: n_members
+         integer(c_int), intent(in) :: n_mem(*)
+         integer(c_int), intent(in) :: m_first(*)
+         integer(c_int), intent(in) :: todo(*)
+         real(c_double), intent(in) :: xm(*)
+         real(c_double), intent(in) :: alpha(*)
+         real(c_double), intent(in) :: c6(*)
+         real(c_double), intent(in) :: r_vdw(*)
+         real(c_double), intent(in) :: w(*)
+         real(c_double), value :: beta
+         real(c_double), value :: a_damp
+         integer(c_int), value :: do_gradients
+      end subroutine mbd_nl_gpu_launch
+
+      subroutine mbd_nl_gpu_wait(energy, info, de_dx, de_dalpha, de_dc6, de_dr, de_dw, device_seconds) &
+         bind(C, name="mbd_nl_gpu_wait")
+         use iso_c_binding
+         real(c_double), intent(inout) :: energy(*)
+         integer(c_int), intent(inout) :: info(*)
+         real(c_double), intent(inout) :: de_dx(*)
+         real(c_double), intent(inout) :: de_dalpha(*)
+         real(c_double), intent(inout) :: de_dc6(*)
+         real(c_double), intent(inout) :: de_dr(*)
+         real(c_double), intent(inout) :: de_dw(*)
+         real(c_double), intent(out) :: device_seconds
+      end subroutine mbd_nl_gpu_wait
+
    END INTERFACE
 END MODULE F_B_C
 
