@@ -21,9 +21,10 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   enumeration and selection, `gpu_meminfo`, the debug pointer printers.
 - `gpu_blas.cu` / `.h` — hipBLAS handle lifetime and the dense products
   (`mmul_t_n`, `mvmul_n`, `mmul_n_t`, `dgemm_n_n`).
-- `gpu_scan.cu` / `.h` — block reduction, recursive reduction and inclusive
-  scan over per-pair flag arrays. Used by both `mad_pdf` and
-  `mad_electrostatics` to compact their neighbour lists.
+- `gpu_scan.cu` / `.h` — block reduction, recursive reduction, and the
+  integer scan: tile totals, one block's scan of them, then each tile offset
+  by its total. The MAD neighbour lists, the scatter and the device-built
+  lists and batches use it.
 
 **GAP** (declarations in `gap_gpu.h`)
 
