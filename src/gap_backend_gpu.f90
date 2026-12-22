@@ -30,6 +30,7 @@ module gap_backend
    use types
    use gap
    use gap_2b_sums, only: interpolation_tables_on, tab2b, tab2b_get
+   use error, only: turbogap_abort
    use timing
    use F_B_C
    use iso_c_binding
@@ -41,6 +42,7 @@ module gap_backend
    public :: gap_backend_begin
    public :: gap_backend_end
    public :: gap_backend_pair_data
+   public :: gap_backend_geometry_on_device
    public :: add_2b_contribution
    public :: add_core_pot_contribution
    public :: add_3b_contribution
@@ -78,6 +80,8 @@ module gap_backend
 !   Between gap_backend_begin and gap_backend_end: the device holds this
 !   evaluation's list and geometry (gap_backend_pair_data).
    logical, save :: pairs_ready = .false.
+!   The last gap_backend_begin formed rjs and xyz on the device, or matched the host's.
+   logical, save :: geometry_was_device = .false.
 
 contains
 
@@ -98,7 +102,8 @@ contains
                                 neighbors_list, i_beg, i_end, j_beg, j_end, positions)
 
       use neighbors, only: geometry_rjs, geometry_list, geometry_positions, geometry_n_pairs, &
-                           geometry_n_positions, geometry_inline, geometry_box_l, geometry_generation, geometry_calls
+                           geometry_n_positions, geometry_inline, geometry_box_l, geometry_generation, geometry_calls, &
+                           geometry_check_due, geometry_host_valid
       implicit none
       type(input_parameters), intent(inout) :: params
       real(dp), intent(in), target :: positions(:, :)
@@ -196,6 +201,13 @@ contains
          call cpy_htod(c_loc(positions), positions_d, st_positions, gpu_stream)
       end if
 
+!     A list with no check due counts as checked once an earlier one has been.
+      if (use_device .and. checked_generation >= 0 .and. checked_generation /= list_generation .and. &
+          .not. geometry_check_due(list_generation)) checked_generation = list_generation
+      if (.not. (use_device .and. checked_generation == list_generation) .and. .not. geometry_host_valid) then
+         write (*, '(A)') ' <<<< GPU >>>> the host skipped the pair geometry but the device cannot form it'
+         call turbogap_abort()
+      end if
       if (use_device .and. checked_generation == list_generation) then
          call gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, geometry_box_l(1), &
                                 geometry_box_l(2), geometry_box_l(3), rjs_d, xyz_d, c_false, &
@@ -223,9 +235,15 @@ contains
          end if
       end if
 
+      geometry_was_device = use_device .and. checked_generation == list_generation
       pairs_ready = .true.
 
    end subroutine gap_backend_begin
+
+!   The last evaluation formed rjs and xyz on the device, and still may.
+   logical function gap_backend_geometry_on_device() result(yes)
+      yes = geometry_was_device .and. device_geometry_ok
+   end function gap_backend_geometry_on_device
 
 !   gap_backend_begin's device copies of the whole list for a batch built on the
 !   device; ready is false outside gap_backend_begin ... gap_backend_end.

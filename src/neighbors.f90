@@ -62,6 +62,13 @@ module neighbors
    real(dp), public, save :: geometry_box_l(1:3) = 0.d0
    integer, public, save :: geometry_generation = 0
    integer, public, save :: geometry_calls = 0
+!  Set by evaluate (GPU build) when no host code reads rjs and xyz before the
+!  next rebuild: the geometry loop is skipped between rebuilds, the device forms
+!  them, and the host's keep the last values.
+   logical, public, save :: geometry_device_only = .false.
+   public :: geometry_check_due
+!  The latest build_neighbors_list left this step's rjs and xyz on the host.
+   logical, public, save :: geometry_host_valid = .true.
 
 !  Floor on the room made for one site's neighbours, on top of a quarter over
 !  the mean density. Too small only costs the search a second time.
@@ -393,6 +400,8 @@ contains
 !     Orthorhombic minimum image inline, with these cell lengths.
       logical :: inline_box
       logical :: keep_angles
+      logical :: skip_geometry
+      logical :: species_only
       real(dp) :: box_l(1:3)
       real(dp) :: t
 !     A candidate rejected on one axis.
@@ -783,69 +792,96 @@ contains
 !   neighbor_species is written on a rebuild only: it is unchanged between them.
 !   So are the angles when rcut_theta <= 0: all zero, written on the rebuild.
       keep_angles = (.not. rebuild_neighbors_list) .and. rcut_theta <= 0.d0
-      !$omp parallel do default(shared) schedule(static) &
-      !$omp private(i, j, k, k2, dist, d, i_shift, m, t)
-      do i = 1, n_sites
-         if (do_list(i)) then
-            k2 = k2_start(i) - 1
-            do k = 1, n_neigh(i)
-               k2 = k2 + 1
-               j = neighbors_list(k2)
-               if (k == 1) then
-                  rjs(k2) = 0.d0
-                  xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
-                  if (.not. keep_angles) then
-                     thetas(k2) = 0.d0
-                     phis(k2) = 0.d0
-                  end if
-                  if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(i)
-               else
-                  if (inline_box) then
-                     d = 0.d0
-                     do m = 1, 3
-                        t = positions(m, j) - positions(m, i)
-                        if (dabs(t) < box_l(m)) then
-                           if (t <= 0.d0) t = t + box_l(m)
-                        else
-                           t = modulo(t, box_l(m))
-                        end if
-                        if (t > box_l(m)/2.d0) t = t - box_l(m)
-                        dist(m) = t
-                        d = d + t**2
-                     end do
-                     d = dsqrt(d)
+!   A rebuild with no device check due needs only the species and zero angles.
+      skip_geometry = geometry_device_only .and. .not. rebuild_neighbors_list
+      species_only = geometry_device_only .and. rebuild_neighbors_list .and. rcut_theta <= 0.d0 .and. &
+                     .not. geometry_check_due(geometry_generation + 1)
+      if (species_only) then
+         !$omp parallel do default(shared) schedule(static) private(i, k, k2)
+         do i = 1, n_sites
+            if (do_list(i)) then
+               k2 = k2_start(i) - 1
+               do k = 1, n_neigh(i)
+                  k2 = k2 + 1
+                  thetas(k2) = 0.d0
+                  phis(k2) = 0.d0
+                  if (k == 1) then
+                     neighbor_species(k2) = species_supercell(i)
                   else
-                     call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
-                                       c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                     neighbor_species(k2) = species_supercell(neighbors_list(k2))
                   end if
-                  rjs(k2) = d
-                  xyz(1:3, k2) = dist
-                  if (keep_angles) then
-                     continue
-                  else if (d > rcut_theta) then
-                     thetas(k2) = 0.d0
-                     phis(k2) = 0.d0
-!           Avoid numerical artifacts
-                  else if (dabs(dist(3)) >= d) then
-                     if (dist(3) > 0.d0) then
+               end do
+            end if
+         end do
+         !$omp end parallel do
+         skip_geometry = .true.
+      end if
+      if (.not. skip_geometry) then
+         !$omp parallel do default(shared) schedule(static) &
+         !$omp private(i, j, k, k2, dist, d, i_shift, m, t)
+         do i = 1, n_sites
+            if (do_list(i)) then
+               k2 = k2_start(i) - 1
+               do k = 1, n_neigh(i)
+                  k2 = k2 + 1
+                  j = neighbors_list(k2)
+                  if (k == 1) then
+                     rjs(k2) = 0.d0
+                     xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
+                     if (.not. keep_angles) then
                         thetas(k2) = 0.d0
-                     else
-                        thetas(k2) = dacos(-1.d0)
+                        phis(k2) = 0.d0
                      end if
-                     phis(k2) = datan2(dist(2), dist(1))
+                     if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(i)
                   else
-                     thetas(k2) = dacos(dist(3)/d)
-                     phis(k2) = datan2(dist(2), dist(1))
+                     if (inline_box) then
+                        d = 0.d0
+                        do m = 1, 3
+                           t = positions(m, j) - positions(m, i)
+                           if (dabs(t) < box_l(m)) then
+                              if (t <= 0.d0) t = t + box_l(m)
+                           else
+                              t = modulo(t, box_l(m))
+                           end if
+                           if (t > box_l(m)/2.d0) t = t - box_l(m)
+                           dist(m) = t
+                           d = d + t**2
+                        end do
+                        d = dsqrt(d)
+                     else
+                        call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
+                                          c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                     end if
+                     rjs(k2) = d
+                     xyz(1:3, k2) = dist
+                     if (keep_angles) then
+                        continue
+                     else if (d > rcut_theta) then
+                        thetas(k2) = 0.d0
+                        phis(k2) = 0.d0
+!           Avoid numerical artifacts
+                     else if (dabs(dist(3)) >= d) then
+                        if (dist(3) > 0.d0) then
+                           thetas(k2) = 0.d0
+                        else
+                           thetas(k2) = dacos(-1.d0)
+                        end if
+                        phis(k2) = datan2(dist(2), dist(1))
+                     else
+                        thetas(k2) = dacos(dist(3)/d)
+                        phis(k2) = datan2(dist(2), dist(1))
+                     end if
+                     if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(j)
                   end if
-                  if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(j)
-               end if
-            end do
-         end if
-      end do
-      !$omp end parallel do
+               end do
+            end if
+         end do
+         !$omp end parallel do
+      end if
       deallocate (k2_start)
 
       geometry_calls = geometry_calls + 1
+      geometry_host_valid = .not. skip_geometry
       if (rebuild_neighbors_list) geometry_generation = geometry_generation + 1
       geometry_n_pairs = n_atom_pairs
       geometry_n_positions = size(positions, 2)
@@ -1307,7 +1343,7 @@ contains
       subroutine get_number_of_atom_pairs(n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                           max_Gbytes_per_process, &
                                           i_beg_list, i_end_list, j_beg_list, j_end_list, &
-                                          central, contract, n_sparse, estimated_gb)
+                                          central, contract, n_sparse, estimated_gb, count_all)
 
          implicit none
 
@@ -1323,6 +1359,8 @@ contains
          logical, intent(in), optional :: contract
          integer, intent(in), optional :: n_sparse
          real(dp), intent(out), optional :: estimated_gb
+!        Every listed pair, an upper bound, for a step with no host rjs.
+         logical, intent(in), optional :: count_all
 
          integer, allocatable, intent(out) :: i_beg_list(:)
          integer, allocatable, intent(out) :: i_end_list(:)
@@ -1348,6 +1386,7 @@ contains
          integer, allocatable :: n_in(:)
          integer :: n_central
          logical :: use_contract
+         logical :: all_pairs
 
          n_sites = size(n_neigh)
          n_atom_pairs = size(rjs)
@@ -1361,14 +1400,20 @@ contains
             k_start(i) = k
             k = k + n_neigh(i)
          end do
-         !$omp parallel do default(shared) schedule(static) private(i, j)
-         do i = 1, n_sites
-            n_in(i) = 0
-            do j = 1, n_neigh(i)
-               if (rjs(k_start(i) + j) < rcut) n_in(i) = n_in(i) + 1
+         all_pairs = .false.
+         if (present(count_all)) all_pairs = count_all
+         if (all_pairs) then
+            n_in(1:n_sites) = n_neigh(1:n_sites)
+         else
+            !$omp parallel do default(shared) schedule(static) private(i, j)
+            do i = 1, n_sites
+               n_in(i) = 0
+               do j = 1, n_neigh(i)
+                  if (rjs(k_start(i) + j) < rcut) n_in(i) = n_in(i) + 1
+               end do
             end do
-         end do
-         !$omp end parallel do
+            !$omp end parallel do
+         end if
          n_central = n_sites
          if (present(central)) then
             do i = 1, n_sites
@@ -1441,9 +1486,15 @@ contains
             end if
          end do
          return
-
       end subroutine
 #endif
+
+!  Whether the device checks itself on list generation: the 1st, 2nd, 4th, 8th ...
+      logical function geometry_check_due(generation) result(due)
+         integer, intent(in) :: generation
+
+         due = generation <= 2 .or. iand(generation, generation - 1) == 0
+      end function geometry_check_due
 
 !
 ! This subroutine returns the fractional coordinates from a list of

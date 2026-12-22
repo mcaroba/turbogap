@@ -38,7 +38,7 @@ module turbogap_evaluate
    use turbogap_structure, only: state_t
    use turbogap_domain, only: domain_t, neighbors_t, domain_complete_e0, domain_complete_sites, domain_total_dipole, &
                               domain_n_total, domain_decomposed, domain_site_values, domain_site_ids, domain_exp_view, &
-                              domain_complete_contributions, exp_on_domains
+                              domain_complete_contributions, exp_on_domains, domain_integrating
    use turbogap_setup, only: model_t, pdf_device_pairs
    use turbogap_results, only: results_t, results_prepare
    use turbogap_loop, only: loop_t
@@ -51,6 +51,11 @@ module turbogap_evaluate
    use turbogap_output, only: print_single_point_energies, write_debug_forces, write_single_point
    use gap_backend, only: gap_backend_begin, gap_backend_end, add_2b_contribution, &
                           add_core_pot_contribution, add_3b_contribution
+#ifdef _GPU
+   use gap_backend, only: gap_backend_geometry_on_device
+   use turbogap_soap, only: soap_batches_on_device
+   use neighbors, only: geometry_device_only
+#endif
    use exp_utils, only: calculate_exp_interpolation, build_exp_weights
    use exp_interface, only: get_write_condition, get_overwrite_condition, preprocess_exp_data
    use read_files, only: write_exp_data
@@ -450,6 +455,20 @@ contains
       if (params%do_prediction .and. .not. params%do_md .and. .not. params%do_mc) then
          call write_single_point(comm, res, state, dyn, params, model, loop)
       end if
+
+#ifdef _GPU
+!     The host skips the pair geometry until the next rebuild only when nothing
+!     on it reads nl%xyz or nl%rjs: not the replicated integrator, vdW,
+!     electrostatics, XPS, the spectra, or a GAP list cut from a longer one.
+      geometry_device_only = params%do_md .and. .not. params%do_mc .and. domain_integrating(dom) .and. &
+                             params%do_prediction .and. gap_backend_geometry_on_device() .and. &
+                             soap_batches_on_device .and. .not. associated(gnl, gap_nl) .and. &
+                             params%vdw_type == "none" .and. &
+                             .not. (do_electrostatics .and. trim(params%estat_method) /= "none") .and. &
+                             .not. (any_has_core_electron_be(model%soap_turbo_hypers) .and. model%valid_xps) .and. &
+                             .not. (params%do_pair_distribution .or. params%do_structure_factor .or. &
+                                    params%do_xrd .or. params%do_nd)
+#endif
    contains
 
 !     The pair distribution, structure factor, XRD and ND, on the structure and

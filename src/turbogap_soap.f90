@@ -51,7 +51,7 @@ module turbogap_soap
    use iso_c_binding
    use F_B_C, only: gpu_malloc_async, cpy_htod, gpu_free_async, cpy_dtoh, gpu_stream_sync, gpu_soap_batch_build, &
                     gpu_soap_batch_take
-   use neighbors, only: get_number_of_atom_pairs_batches, geometry_generation
+   use neighbors, only: get_number_of_atom_pairs_batches, geometry_generation, geometry_check_due, geometry_host_valid
    use gpu_context, only: gpu_stream
    use soap_turbo_desc, only: get_species_supercell, soap_dumps_on
    use gap_interface, only: soap_batch_t, prepare_gap_soap_batch
@@ -66,6 +66,8 @@ module turbogap_soap
 !  each rebuild is also made on the host and compared; a difference returns them
 !  to the host for the run. batch_checked(i): the generation i was checked at.
    logical, save :: device_batches_ok = .true.
+!  Every descriptor of the last compute_soap ran on device batches.
+   logical, public, save :: soap_batches_on_device = .false.
    integer, allocatable, save :: batch_checked(:)
 #endif
 
@@ -156,6 +158,9 @@ contains
       !     Loop through soap_turbo descriptors - we always call this routine, even if we don't want to do prediction
       n_lp_count = 0 ! This counts the local properties
       call time_start(time%gap)
+#ifdef _GPU
+      soap_batches_on_device = .true.
+#endif
       do i = 1, model%n_soap_turbo
          call time_start(time%soap)
          !       Compute number of pairs for this SOAP. SOAP has in general a different cutoff than overall max
@@ -193,7 +198,8 @@ contains
                                           i_end_list, j_beg_list, j_end_list, central=soap_central, &
                                           contract=params%do_derivatives .and. .not. params%write_derivatives &
                                           .and. .not. model%soap_turbo_hypers(i)%is_dipole_model, &
-                                          n_sparse=model%soap_turbo_hypers(i)%n_sparse, estimated_gb=soap_need_gb)
+                                          n_sparse=model%soap_turbo_hypers(i)%n_sparse, estimated_gb=soap_need_gb, &
+                                          count_all=.not. geometry_host_valid)
             if (comm%rank == 0 .and. i > n_split_reported) then
                write (*, '(A,I0,A,F8.3,A,I0,A,I0,A,I0,A)') ' <<<< GPU MEM >>>> soap_turbo descriptor ', i, &
                   ': ~', soap_need_gb, ' GB on the device -> ', size(i_beg_list), ' batch(es) on rank 0 (n_soap ', &
@@ -511,6 +517,7 @@ contains
             call gpu_free_async(sp_sc_d, gpu_stream)
             call gpu_free_async(mult_sc_d, gpu_stream)
          end if
+         soap_batches_on_device = soap_batches_on_device .and. use_dev .and. device_batches_ok
 #endif
          deallocate (i_beg_list, i_end_list, j_beg_list, j_end_list)
 #ifdef _GPU
@@ -689,6 +696,8 @@ contains
          b%ready = .true.
 
          if (batch_checked(i) == geometry_generation) return
+!        Checked before, and no check due on this list.
+         if (batch_checked(i) >= 0 .and. .not. geometry_check_due(geometry_generation)) return
          call prepare_batch(jb, h)
          if (same_batch(b, h)) then
             batch_checked(i) = geometry_generation
