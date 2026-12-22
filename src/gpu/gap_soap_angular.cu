@@ -263,7 +263,8 @@ static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rj
               hipDoubleComplex tmp_prefm = prefm_global_d[k_ij + m * n_atom_pairs];
               loc_emphi.x = ilexp * tmp_prefm.x;
               loc_emphi.y = ilexp * tmp_prefm.y;
-              eimphi_global_d[k_ij + k * n_atom_pairs] = loc_emphi;
+              if (eimphi_global_d) // contract mode reads it nowhere
+                eimphi_global_d[k_ij + k * n_atom_pairs] = loc_emphi;
               hipDoubleComplex loc_exp_coeff;
               loc_exp_coeff.x = amplitude * preflm_d[k] * plm_array_global_d[k_ij + k * n_atom_pairs] * loc_emphi.x;
               loc_exp_coeff.y = amplitude * preflm_d[k] * plm_array_global_d[k_ij + k * n_atom_pairs] * loc_emphi.y;
@@ -478,5 +479,86 @@ extern "C" void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, doubl
       hipMemGetInfo(& free, & total);
       counter++;
       printf("\nFree memory %zu, from %zu in iteration %d\n", free/1024/1024, total/1024/1024, counter); */
+  gpuErrchk(hipFreeAsync(prefm_global_d, stream[0]));
+}
+
+
+// The per-pair record gpu_soap_pair_contract forms A's derivatives from: rl is
+// (2 lmax + 6, n_atom_pairs), pair fastest, then int order[n_atom_pairs] and two
+// counters zeroed on entry. Rows: l, c(l) = prefl_der(l)/prefl(l) - 2 scaling/sigma
+// (A_r = c A); lmax+1+l, rho(l) = prefl(l)/prefl(l-1), 0 for l = 0; 2 lmax+2 and +3,
+// cos and sin(phi); 2 lmax+4, 1/s for x^2 <= 0.9, else 0; 2 lmax+5, x = cos(theta).
+// order puts pairs out of rcut (all zeros) and with 1/s first, near-axis pairs last.
+static void cuda_get_contract_rl(double* rl, double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d, double* atom_sigma_in_d,
+                                 double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax,
+                                 double* prefl_global_d, hipStream_t* stream) {
+  tg_parallel_for(
+      "turbogap_soap_contract_rl", n_atom_pairs, stream,
+      TG_LAMBDA(const int k_ij) {
+        const long long ld = n_atom_pairs;
+        int* order = (int*) (rl + ld * (2 * lmax + 6));
+        int* counts = order + n_atom_pairs;
+        double rj = rjs_d[k_ij];
+        if (!(rj < rcut)) {
+          for (int r = 0; r < 2 * lmax + 6; r++)
+            rl[k_ij + ld * r] = 0.0;
+          order[TG_ATOMIC_FETCH_ADD(&counts[0], 1)] = k_ij;
+          return;
+        }
+        double phi = phis_d[k_ij];
+        rl[k_ij + ld * (2 * lmax + 2)] = cos(phi);
+        rl[k_ij + ld * (2 * lmax + 3)] = sin(phi);
+        double x = cos(thetas_d[k_ij]);
+        bool pole = x * x > 0.9;
+        rl[k_ij + ld * (2 * lmax + 4)] = pole ? 0.0 : 1.0 / sqrt(1.0 - x * x);
+        rl[k_ij + ld * (2 * lmax + 5)] = x;
+        if (pole)
+          order[n_atom_pairs - 1 - TG_ATOMIC_FETCH_ADD(&counts[1], 1)] = k_ij;
+        else
+          order[TG_ATOMIC_FETCH_ADD(&counts[0], 1)] = k_ij;
+        int i_sp = 1;
+        for (i_sp = 1; i_sp <= n_species; i_sp++)
+          if (mask_d[k_ij + (i_sp - 1) * n_atom_pairs])
+            break;
+        double atom_sigma = atom_sigma_in_d[i_sp - 1] + atom_sigma_scaling_d[i_sp - 1] * rj;
+        double scaling = atom_sigma_scaling_d[i_sp - 1];
+        double coeff1 = 2.0 * rj / (atom_sigma * atom_sigma);
+        double coeff2 = 1.0 - scaling * rj / atom_sigma;
+        double sig_fac = 2.0 * scaling / atom_sigma;
+        double plm1 = 0.0;
+        double pl = prefl_global_d[k_ij];
+        for (int l = 0; l <= lmax; l++) {
+          double plp1 = l < lmax ? prefl_global_d[k_ij + (l + 1) * ld] : 0.0;
+          double ilexp_der;
+          if (l == 0)
+            ilexp_der = coeff1 * (plp1 - pl);
+          else
+            ilexp_der = (-coeff1 - (2.0 * l + 2.0) / rj) * pl + coeff1 * plm1;
+          if (rj < 1.0e-5)
+            ilexp_der = 0.0;
+          ilexp_der *= coeff2;
+          rl[k_ij + ld * l] = (pl != 0.0 ? ilexp_der / pl : 0.0) - sig_fac;
+          rl[k_ij + ld * (lmax + 1 + l)] = plm1 != 0.0 ? pl / plm1 : 0.0;
+          plm1 = pl;
+          pl = plp1;
+        }
+      },
+      tpb);
+}
+
+// For gpu_soap_pair_contract: A bitwise as gpu_get_exp_coeff_array forms it, and
+// the record rl in place of its derivatives.
+extern "C" void gpu_get_exp_coeff_contract(double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d, double* atom_sigma_in_d,
+                                           double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax,
+                                           int kmax, double* prefl_global_d, double* plm_array_global_d, double* preflm_d,
+                                           hipDoubleComplex* exp_coeff_d, double* rl_d, hipStream_t* stream) {
+  hipDoubleComplex* prefm_global_d;
+  gpuErrchk(hipMallocAsync(&prefm_global_d, n_atom_pairs * (lmax + 1) * sizeof(hipDoubleComplex), stream[0]));
+  cuda_get_exp_coeff_one(nullptr, rjs_d, phis_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species, lmax,
+                         kmax, prefl_global_d, prefm_global_d, preflm_d, plm_array_global_d, exp_coeff_d, stream);
+  gpuErrchk(
+      hipMemsetAsync((int*) (rl_d + (2 * lmax + 6) * (long long) n_atom_pairs) + n_atom_pairs, 0, 2 * sizeof(int), stream[0]));
+  cuda_get_contract_rl(rl_d, rjs_d, phis_d, thetas_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species,
+                       lmax, prefl_global_d, stream);
   gpuErrchk(hipFreeAsync(prefm_global_d, stream[0]));
 }

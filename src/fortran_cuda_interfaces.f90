@@ -371,7 +371,8 @@ MODULE F_B_C
       end subroutine
 
       subroutine gpu_soap_keep_expansion(soap_d, sqrt_dot_d, cnk_d, rad_d, rad_der_d, &
-                                         ang_d, ang_rad_d, ang_azi_d, ang_pol_d, rjs_d, thetas_d, phis_d, &
+                                         ang_d, ang_rad_d, ang_azi_d, ang_pol_d, rl_d, preflm_d, &
+                                         rjs_d, thetas_d, phis_d, &
                                          k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_d, skip_soap_component_d, &
                                          rcut_max, n_sites, n_pairs, n_soap, k_max, n_max, l_max, gpu_stream) &
          bind(C, name="gpu_soap_keep_expansion")
@@ -385,6 +386,8 @@ MODULE F_B_C
          type(c_ptr), value :: ang_rad_d
          type(c_ptr), value :: ang_azi_d
          type(c_ptr), value :: ang_pol_d
+         type(c_ptr), value :: rl_d
+         type(c_ptr), value :: preflm_d
          type(c_ptr), value :: rjs_d
          type(c_ptr), value :: thetas_d
          type(c_ptr), value :: phis_d
@@ -502,6 +505,32 @@ MODULE F_B_C
          integer(c_int), value :: n_atom_pairs
          integer(c_int), value :: kmax
          integer(c_int), value :: lmax
+      end subroutine
+
+      subroutine gpu_get_exp_coeff_contract(rjs_d, phis_d, thetas_d, &
+                                            mask_d, atom_sigma_in_d, atom_sigma_scaling_d, &
+                                            rcut, n_atom_pairs, n_species, lmax, kmax, &
+                                            prefl_array_global_d, plm_array_global_d, &
+                                            preflm_d, exp_coeff_d, rl_d, gpu_stream) &
+         bind(C, name="gpu_get_exp_coeff_contract")
+         use iso_c_binding
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: phis_d
+         type(c_ptr), value :: thetas_d
+         type(c_ptr), value :: mask_d
+         type(c_ptr), value :: atom_sigma_in_d
+         type(c_ptr), value :: atom_sigma_scaling_d
+         real(c_double), value :: rcut
+         integer(c_int), value :: n_atom_pairs
+         integer(c_int), value :: n_species
+         integer(c_int), value :: lmax
+         integer(c_int), value :: kmax
+         type(c_ptr), value :: prefl_array_global_d
+         type(c_ptr), value :: plm_array_global_d
+         type(c_ptr), value :: preflm_d
+         type(c_ptr), value :: exp_coeff_d
+         type(c_ptr), value :: rl_d
+         type(c_ptr) :: gpu_stream
       end subroutine
 
       subroutine gpu_get_exp_coeff_array(eimphi_global_d, thetas_d, &

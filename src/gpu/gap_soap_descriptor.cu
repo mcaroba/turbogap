@@ -550,7 +550,9 @@ struct soap_expansion {
   int* k2_start_d;
   int* n_neigh_d;
   double* multiplicity_d;
+  double* rl_d;
   int2* index_d;
+  double* tab_d;
   double rcut_max;
   int n_sites;
   int n_pairs;
@@ -562,29 +564,246 @@ struct soap_expansion {
 
 static soap_expansion kept = {};
 
+// With rl_d, ang_d's derivatives are null and gpu_soap_pair_contract forms them
+// with tab_d(k_max, 5), pf = preflm, k = l(l+1)/2 + m, 0 where the condition fails:
+//   al = 0.5 (l+m)(l-m+1) pf(l, m)/pf(l, m-1)      m >= 1
+//   be = -0.5 pf(l, m)/pf(l, m+1), -1 x for m = 0   m < l
+//   ga = 0.5 pf(l, m)/pf(l-1, m+1)                  1 <= m <= l-2
+//   de = 0.5 (l+m-1)(l+m) pf(l, m)/pf(l-1, m-1)     m >= 1
+//   gt = (l+m) pf(l, m)/pf(l-1, m)                  m < l
 extern "C" void gpu_soap_keep_expansion(double* soap_d, double* sqrt_dot_d, hipDoubleComplex* cnk_d, double* rad_d,
                                         double* rad_der_d, hipDoubleComplex* ang_d, hipDoubleComplex* ang_rad_d,
-                                        hipDoubleComplex* ang_azi_d, hipDoubleComplex* ang_pol_d, double* rjs_d, double* thetas_d,
-                                        double* phis_d, int* k2_i_site_d, int* k2_start_d, int* n_neigh_d, double* multiplicity_d,
-                                        bool* skip_soap_component_d, double rcut_max, int n_sites, int n_pairs, int n_soap,
-                                        int k_max, int n_max, int l_max, hipStream_t* stream) {
-  kept = {soap_d,    sqrt_dot_d, cnk_d,    rad_d,   rad_der_d,   ang_d,      ang_rad_d, ang_azi_d,
-          ang_pol_d, rjs_d,      thetas_d, phis_d,  k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_d,
-          nullptr,   rcut_max,   n_sites,  n_pairs, n_soap,      k_max,      n_max,     l_max};
+                                        hipDoubleComplex* ang_azi_d, hipDoubleComplex* ang_pol_d, double* rl_d, double* preflm_d,
+                                        double* rjs_d, double* thetas_d, double* phis_d, int* k2_i_site_d, int* k2_start_d,
+                                        int* n_neigh_d, double* multiplicity_d, bool* skip_soap_component_d, double rcut_max,
+                                        int n_sites, int n_pairs, int n_soap, int k_max, int n_max, int l_max,
+                                        hipStream_t* stream) {
+  kept = {};
+  kept.soap_d = soap_d;
+  kept.sqrt_dot_d = sqrt_dot_d;
+  kept.cnk_d = cnk_d;
+  kept.rad_d = rad_d;
+  kept.rad_der_d = rad_der_d;
+  kept.ang_d = ang_d;
+  kept.ang_rad_d = ang_rad_d;
+  kept.ang_azi_d = ang_azi_d;
+  kept.ang_pol_d = ang_pol_d;
+  kept.rjs_d = rjs_d;
+  kept.thetas_d = thetas_d;
+  kept.phis_d = phis_d;
+  kept.k2_i_site_d = k2_i_site_d;
+  kept.k2_start_d = k2_start_d;
+  kept.n_neigh_d = n_neigh_d;
+  kept.multiplicity_d = multiplicity_d;
+  kept.rl_d = rl_d;
+  kept.rcut_max = rcut_max;
+  kept.n_sites = n_sites;
+  kept.n_pairs = n_pairs;
+  kept.n_soap = n_soap;
+  kept.k_max = k_max;
+  kept.n_max = n_max;
+  kept.l_max = l_max;
   hipMallocAsync((void**) &kept.index_d, sizeof(int2) * n_max * n_max * (l_max + 1), stream[0]);
   cuda_get_soap_index(kept.index_d, skip_soap_component_d, n_max, l_max, stream);
+  if (rl_d) {
+    hipMallocAsync((void**) &kept.tab_d, sizeof(double) * 5 * k_max, stream[0]);
+    double* tab_d = kept.tab_d;
+    tg_parallel_for(
+        "turbogap_soap_contract_tables", l_max + 1, stream,
+        TG_LAMBDA(const int l) {
+          const double* pf = preflm_d;
+          for (int m = 0; m <= l; m++) {
+            int k = l * (l + 1) / 2 + m;
+            tab_d[k] = m > 0 ? 0.5 * (l + m) * (l - m + 1) * pf[k] / pf[k - 1] : 0.0;
+            tab_d[k + k_max] = m < l ? (m == 0 ? -1.0 : -0.5) * pf[k] / pf[k + 1] : 0.0;
+            tab_d[k + 2 * k_max] = m > 0 && m + 1 <= l - 1 ? 0.5 * pf[k] / pf[k - l + 1] : 0.0;
+            tab_d[k + 3 * k_max] = m > 0 ? 0.5 * (l + m - 1) * (l + m) * pf[k] / pf[k - l - 1] : 0.0;
+            tab_d[k + 4 * k_max] = m < l ? (l + m) * pf[k] / pf[k - l] : 0.0;
+          }
+        },
+        tpb);
+  }
 }
 
 extern "C" void gpu_soap_expansion_release(hipStream_t* stream) {
-  // All but index_d came from gpu_malloc_async and leave its ledger here.
-  void* owned[] = {kept.sqrt_dot_d, kept.cnk_d, kept.rad_d,    kept.rad_der_d, kept.ang_d,       kept.ang_rad_d,  kept.ang_azi_d,
-                   kept.ang_pol_d,  kept.rjs_d, kept.thetas_d, kept.phis_d,    kept.k2_i_site_d, kept.k2_start_d, kept.n_neigh_d};
+  // All but index_d and tab_d came from gpu_malloc_async and leave its ledger here.
+  void* owned[] = {kept.sqrt_dot_d, kept.cnk_d,     kept.rad_d,       kept.rad_der_d,  kept.ang_d,
+                   kept.ang_rad_d,  kept.ang_azi_d, kept.ang_pol_d,   kept.rl_d,       kept.rjs_d,
+                   kept.thetas_d,   kept.phis_d,    kept.k2_i_site_d, kept.k2_start_d, kept.n_neigh_d};
   for (void* p : owned)
     if (p)
       cuda_free_async(&p, stream);
   if (kept.index_d)
     hipFreeAsync(kept.index_d, stream[0]);
+  if (kept.tab_d)
+    hipFreeAsync(kept.tab_d, stream[0]);
   kept = {};
+}
+
+// gpu_soap_pair_contract's per-(pair, n) sums with A's derivatives formed from A,
+// e = exp(i phi), x = cos(t), s = sqrt(1-x^2): A_r(l, m) = c(l) A(l, m), summed
+// per l. For x^2 <= 0.9 (contract_derived), as the host soap_contract:
+//   A_a(l, m) = -i m A(l, m)/s
+//   A_p(l, m) = [gt rho(l) A(l-1, m) - l x A(l, m)]/s (m >= 1), A_p(l, 0) = be e A(l, 1)
+// Nearer the axis 1/s amplifies A's rounding, so contract_axis has no s:
+//   A_p(l, m) = al e* A(l, m-1) + be e A(l, m+1)
+//   A_a(l, m) = i rho(l) [ga e A(l-1, m+1) + de e* A(l-1, m-1)]
+// LM >= 0 is l_max at compile time, for unrolling; -1 reads it from c.
+struct contract_args {
+  const hipDoubleComplex* H;
+  const hipDoubleComplex* ang;
+  const double* rl;
+  const double* tab;
+  const double* rad;
+  const double* rad_der;
+  const int* k2_i_site;
+  double* part;
+  int n_pairs;
+  int n_max;
+  int k_max;
+  int l_max;
+};
+
+template <int LM> TG_INLINE_FUNCTION void contract_derived(const contract_args& c, int k2, int n) {
+  const int l_max = LM >= 0 ? LM : c.l_max;
+  const long long ld = c.n_pairs;
+  const int i = c.k2_i_site[k2] - 1;
+  const hipDoubleComplex* hi = c.H + (n - 1 + (long long) c.n_max * c.k_max * i);
+  const hipDoubleComplex* ang = c.ang + k2;
+  const double* rl = c.rl + k2;
+  const double* be = c.tab + c.k_max;
+  const double* gt = c.tab + 4 * c.k_max;
+  const int n_max = c.n_max;
+  const double cph = rl[ld * (2 * l_max + 2)];
+  const double sph = rl[ld * (2 * l_max + 3)];
+  const double inv_s = rl[ld * (2 * l_max + 4)];
+  const double x = rl[ld * (2 * l_max + 5)];
+  double s_a = 0.0, s_c = 0.0;
+  double q0x = 0.0, q0y = 0.0; // sum of be(l, 0) A(l, 1) H*(l, 0)
+  double pa = 0.0, pp = 0.0;
+#pragma unroll
+  for (int l = 0; l <= l_max; l++) {
+    const int k0 = l * (l + 1) / 2;
+    hipDoubleComplex h = hi[n_max * k0];
+    hipDoubleComplex a = ang[ld * k0];
+    double p = a.x * h.x + a.y * h.y;
+    if (l > 0) {
+      hipDoubleComplex z = ang[ld * (k0 + 1)];
+      q0x += be[k0] * (z.x * h.x + z.y * h.y);
+      q0y += be[k0] * (z.y * h.x - z.x * h.y);
+    }
+    double p1 = 0.0, p4 = 0.0;
+#pragma unroll
+    for (int m = 1; m <= l; m++) {
+      const int k = k0 + m;
+      h = hi[n_max * k];
+      a = ang[ld * k];
+      p1 += a.x * h.x + a.y * h.y;
+      pa += m * (a.y * h.x - a.x * h.y);
+      if (m < l) {
+        hipDoubleComplex a1 = ang[ld * (k - l)];
+        p4 += gt[k] * (a1.x * h.x + a1.y * h.y);
+      }
+    }
+    p += p1;
+    s_a += p;
+    s_c += rl[ld * l] * p;
+    pp += rl[ld * (l_max + 1 + l)] * p4 - l * x * p1;
+  }
+  const double rad = c.rad[n - 1 + k2 * n_max];
+  const double rad_der = c.rad_der[n - 1 + k2 * n_max];
+  const long long o = 3 * (n - 1 + (long long) n_max * k2);
+  c.part[o] = rad_der * s_a + rad * s_c;
+  c.part[o + 1] = rad * (pa * inv_s);
+  c.part[o + 2] = rad * (pp * inv_s + (cph * q0x - sph * q0y));
+}
+
+template <int LM> TG_INLINE_FUNCTION void contract_axis(const contract_args& c, int k2, int n) {
+  const int l_max = LM >= 0 ? LM : c.l_max;
+  const long long ld = c.n_pairs;
+  const int i = c.k2_i_site[k2] - 1;
+  const hipDoubleComplex* hi = c.H + (n - 1 + (long long) c.n_max * c.k_max * i);
+  const hipDoubleComplex* ang = c.ang + k2;
+  const double* rl = c.rl + k2;
+  const double* al = c.tab;
+  const double* be = c.tab + c.k_max;
+  const double* ga = c.tab + 2 * c.k_max;
+  const double* de = c.tab + 3 * c.k_max;
+  const int n_max = c.n_max;
+  const double cph = rl[ld * (2 * l_max + 2)];
+  const double sph = rl[ld * (2 * l_max + 3)];
+  double s_a = 0.0, s_c = 0.0;
+  double p1x = 0.0, p1y = 0.0, p2x = 0.0, p2y = 0.0; // A_p: e* and e parts
+  double a1x = 0.0, a1y = 0.0, a2x = 0.0, a2y = 0.0; // A_a: e and e* parts
+#pragma unroll
+  for (int l = 0; l <= l_max; l++) {
+    const int k0 = l * (l + 1) / 2;
+    double p = 0.0;
+    double u1x = 0.0, u1y = 0.0, u2x = 0.0, u2y = 0.0;
+#pragma unroll
+    for (int m = 0; m <= l; m++) {
+      const int k = k0 + m;
+      hipDoubleComplex h = hi[n_max * k];
+      hipDoubleComplex a = ang[ld * k];
+      p += a.x * h.x + a.y * h.y;
+      if (m > 0) {
+        // z H* for z = A(l, m-1), then A(l-1, m-1), A(l-1, m+1)
+        hipDoubleComplex z = ang[ld * (k - 1)];
+        p1x += al[k] * (z.x * h.x + z.y * h.y);
+        p1y += al[k] * (z.y * h.x - z.x * h.y);
+        z = ang[ld * (k - l - 1)];
+        u2x += de[k] * (z.x * h.x + z.y * h.y);
+        u2y += de[k] * (z.y * h.x - z.x * h.y);
+        if (m + 1 <= l - 1) {
+          z = ang[ld * (k - l + 1)];
+          u1x += ga[k] * (z.x * h.x + z.y * h.y);
+          u1y += ga[k] * (z.y * h.x - z.x * h.y);
+        }
+      }
+      if (m < l) {
+        hipDoubleComplex z = ang[ld * (k + 1)];
+        p2x += be[k] * (z.x * h.x + z.y * h.y);
+        p2y += be[k] * (z.y * h.x - z.x * h.y);
+      }
+    }
+    s_a += p;
+    s_c += rl[ld * l] * p;
+    const double rho = rl[ld * (l_max + 1 + l)];
+    a1x += rho * u1x;
+    a1y += rho * u1y;
+    a2x += rho * u2x;
+    a2y += rho * u2y;
+  }
+  const double rad = c.rad[n - 1 + k2 * n_max];
+  const double rad_der = c.rad_der[n - 1 + k2 * n_max];
+  const long long o = 3 * (n - 1 + (long long) n_max * k2);
+  c.part[o] = rad_der * s_a + rad * s_c;
+  // Re(i e A1) + Re(i e* A2), Re(e* P1) + Re(e P2)
+  c.part[o + 1] = rad * ((-sph * a1x - cph * a1y) + (sph * a2x - cph * a2y));
+  c.part[o + 2] = rad * ((cph * p1x + sph * p1y) + (cph * p2x - sph * p2y));
+}
+
+// order[0, counts[0]) take 1/s, its last counts[1] the axis form: one form per
+// warp, and each kernel has the registers of its own.
+template <int LM> static void contract_pairs(const contract_args& c, hipStream_t* stream) {
+  const int* order = (const int*) (c.rl + (long long) c.n_pairs * (2 * c.l_max + 6));
+  const int* counts = order + c.n_pairs;
+  const int n_max = c.n_max;
+  const int n_pairs = c.n_pairs;
+  tg_parallel_for_long(
+      "turbogap_soap_contract_pair_n_rl", (long long) n_pairs * n_max, stream,
+      TG_LAMBDA(const long long t) {
+        if (t / n_max < counts[0])
+          contract_derived<LM>(c, order[t / n_max], t % n_max + 1);
+      },
+      tpb);
+  tg_parallel_for_long(
+      "turbogap_soap_contract_pair_n_axis", (long long) n_pairs * n_max, stream,
+      TG_LAMBDA(const long long t) {
+        if (t / n_max < counts[1])
+          contract_axis<LM>(c, order[n_pairs - 1 - t / n_max], t % n_max + 1);
+      },
+      tpb);
 }
 
 // pair_d(1:3, k) = sign * sum_s G(i, s) dq_s(i)/dr_k, i the site of pair k, for
@@ -654,32 +873,50 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
   // cuda_get_soap_der_thr_one. The central pair is redone below.
   double* part_d;
   hipMallocAsync((void**) &part_d, sizeof(double) * 3 * n_pairs * n_max, stream[0]);
-  tg_parallel_for_long(
-      "turbogap_soap_contract_pair_n", (long long) n_pairs * n_max, stream,
-      TG_LAMBDA(const long long t) {
-        int n = t % n_max + 1;
-        int k2 = t / n_max;
-        int i = e.k2_i_site_d[k2] - 1;
-        double rad = e.rad_d[n - 1 + k2 * n_max];
-        double rad_der = e.rad_der_d[n - 1 + k2 * n_max];
-        double f_rad = 0.0;
-        double f_azi = 0.0;
-        double f_pol = 0.0;
-        for (int k = 1; k <= k_max; k++) {
-          hipDoubleComplex h = H_d[n - 1 + n_max * (k - 1 + k_max * i)];
-          hipDoubleComplex ang = e.ang_d[k2 + n_pairs * (k - 1)];
-          hipDoubleComplex ang_rad = e.ang_rad_d[k2 + n_pairs * (k - 1)];
-          hipDoubleComplex ang_azi = e.ang_azi_d[k2 + n_pairs * (k - 1)];
-          hipDoubleComplex ang_pol = e.ang_pol_d[k2 + n_pairs * (k - 1)];
-          f_rad += rad_der * (ang.x * h.x + ang.y * h.y) + rad * (ang_rad.x * h.x + ang_rad.y * h.y);
-          f_azi += rad * (ang_azi.x * h.x + ang_azi.y * h.y);
-          f_pol += rad * (ang_pol.x * h.x + ang_pol.y * h.y);
-        }
-        part_d[3 * t] = f_rad;
-        part_d[3 * t + 1] = f_azi;
-        part_d[3 * t + 2] = f_pol;
-      },
-      tpb);
+  // With rl_d, A's derivatives are formed from A; otherwise they are read.
+  if (e.rl_d) {
+    contract_args c = {H_d, e.ang_d, e.rl_d, e.tab_d, e.rad_d, e.rad_der_d, e.k2_i_site_d, part_d, n_pairs, n_max, k_max, l_max};
+    switch (l_max) {
+    case 6:
+      contract_pairs<6>(c, stream);
+      break;
+    case 8:
+      contract_pairs<8>(c, stream);
+      break;
+    case 10:
+      contract_pairs<10>(c, stream);
+      break;
+    default:
+      contract_pairs<-1>(c, stream);
+    }
+  } else {
+    tg_parallel_for_long(
+        "turbogap_soap_contract_pair_n", (long long) n_pairs * n_max, stream,
+        TG_LAMBDA(const long long t) {
+          int n = t % n_max + 1;
+          int k2 = t / n_max;
+          int i = e.k2_i_site_d[k2] - 1;
+          double rad = e.rad_d[n - 1 + k2 * n_max];
+          double rad_der = e.rad_der_d[n - 1 + k2 * n_max];
+          double f_rad = 0.0;
+          double f_azi = 0.0;
+          double f_pol = 0.0;
+          for (int k = 1; k <= k_max; k++) {
+            hipDoubleComplex h = H_d[n - 1 + n_max * (k - 1 + k_max * i)];
+            hipDoubleComplex ang = e.ang_d[k2 + n_pairs * (k - 1)];
+            hipDoubleComplex ang_rad = e.ang_rad_d[k2 + n_pairs * (k - 1)];
+            hipDoubleComplex ang_azi = e.ang_azi_d[k2 + n_pairs * (k - 1)];
+            hipDoubleComplex ang_pol = e.ang_pol_d[k2 + n_pairs * (k - 1)];
+            f_rad += rad_der * (ang.x * h.x + ang.y * h.y) + rad * (ang_rad.x * h.x + ang_rad.y * h.y);
+            f_azi += rad * (ang_azi.x * h.x + ang_azi.y * h.y);
+            f_pol += rad * (ang_pol.x * h.x + ang_pol.y * h.y);
+          }
+          part_d[3 * t] = f_rad;
+          part_d[3 * t + 1] = f_azi;
+          part_d[3 * t + 2] = f_pol;
+        },
+        tpb);
+  }
   tg_parallel_for(
       "turbogap_soap_contract_pair", n_pairs, stream,
       TG_LAMBDA(const int k2) {

@@ -40,7 +40,10 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   derivatives, plus the global scaling. Two ~200-line kernels; on a GH200 this
   is where `ncu` measures 5.5% achieved occupancy.
 - `gap_soap_angular.cu` — associated Legendre arrays, the `exp(i m phi)`
-  coefficients and their derivatives, and the `cnk` contraction.
+  coefficients and their derivatives, and the `cnk` contraction. For
+  `gpu_soap_pair_contract` (`gpu_get_exp_coeff_contract`) only the
+  coefficients and a small per-pair record are formed; the contraction forms
+  the derivatives from the coefficients themselves.
 - `gap_soap_descriptor.cu` — the power spectrum from `cnk`, its normalisation,
   the radial/azimuthal/polar derivatives and their conversion to Cartesian, and
   the transposes those need. Also `gpu_soap_pair_contract`, which forces and
