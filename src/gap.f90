@@ -31,6 +31,7 @@ module gap
    use threads, only: threads_in_use
 
    use splines
+   use gap_2b_sums, only: interpolation_tables_on, tab2b, tab2b_get, gauss_sums_2b, gauss_sums_2b_tab
 #ifdef _GPU
    use F_B_C
    use iso_c_binding
@@ -1333,9 +1334,17 @@ contains
       real(dp), intent(out) :: forces(:, :)
       real(dp), intent(out) :: virial(1:3, 1:3)
 
-!     Pairs whose forces are held at once: 3 x n_sparse doubles each.
+      real(dp), pointer, contiguous :: gh(:, :)
+      real(dp), target, save :: null_gh(1:2, 0:0) = 0.d0
+      real(dp) :: tab_inv_h
+      integer :: tab_n
+      integer :: it
+      logical :: use_tab
+
+!     Pairs whose forces are held at once: 3 doubles each.
       integer, parameter :: block_pairs = 4096
-      real(dp), allocatable :: pforce(:, :, :)
+      real(dp), allocatable :: pforce(:, :)
+      real(dp), allocatable :: pref(:)
       real(dp) :: time1
       real(dp) :: time2
       real(dp) :: fcut
@@ -1343,6 +1352,13 @@ contains
       real(dp) :: dfcut
       real(dp) :: this_force(1:3)
       real(dp) :: e_site
+      real(dp) :: inv_s2
+      real(dp) :: r
+      real(dp) :: fscal
+      real(dp), allocatable :: rb(:)
+      real(dp), allocatable :: gs(:)
+      real(dp), allocatable :: hs(:)
+      integer, allocatable :: kb(:)
       integer, allocatable :: k_first(:)
       integer :: n_sparse
       integer :: i
@@ -1350,7 +1366,6 @@ contains
       integer :: k
       integer :: n_sites
       integer :: n_atom_pairs
-      integer :: s
       integer :: sp1
       integer :: sp2
       integer :: n_sites0
@@ -1360,6 +1375,8 @@ contains
       integer :: ie
       integer :: k0
       integer :: c
+      integer :: m
+      integer :: b
       real(dp) :: v
       logical, allocatable :: active(:)
 
@@ -1399,53 +1416,90 @@ contains
          k = k + n_neigh(i)
       end do
 
-!   Energy calculation. A site sums only its own pairs, so sites run in parallel.
+!   A pair adds fcut*G to the energy and -2*xyz/r*(fcut*H/sigma**2 + dfcut*G)
+!   to the force, G and H as in gap_2b_sums.
+      allocate (pref(1:n_sparse))
+      pref(1:n_sparse) = delta**2*alphas(1:n_sparse)*cutoff(1:n_sparse)
+      inv_s2 = 1.d0/sigma**2
+
+!   gh is shared in the parallel regions below, so it is associated even unused.
+      use_tab = .false.
+      gh => null_gh
+      tab_n = 0
+      tab_inv_h = 0.d0
+      if (interpolation_tables_on) then
+         call tab2b_get(rcut, delta, sigma, alphas, cutoff, Qs, it)
+         use_tab = tab2b(it)%ok
+         gh => tab2b(it)%gh
+         tab_n = tab2b(it)%n
+         tab_inv_h = tab2b(it)%inv_h
+      end if
+
+!   A site's pairs within the cutoff are summed together (gauss_sums_2b).
+      m = max(1, maxval(n_neigh))
+      allocate (rb(1:m), gs(1:m), hs(1:m), kb(1:m))
+
       energies = e0
-!   The sum is kept in a scalar: inside the parallel region energies is reached
+
+!   Energy only. A site sums only its own pairs, so sites run in parallel.
+!   The sums are kept in scalars: inside the parallel region energies is reached
 !   through a pointer the compiler cannot prove unaliased, and summing into it
 !   there stops the loop over s being vectorised, which changes the last digits.
-      !$omp parallel do default(none) schedule(dynamic, 64) &
-      !$omp shared(n_sites, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, rcut, buffer, pi, &
-      !$omp        n_sparse, delta, alphas, cutoff, Qs, sigma, energies) &
-      !$omp private(i, j, k, s, fcut, e_site)
-      do i = 1, n_sites
-         if (species(i) /= sp1 .and. species(i) /= sp2) then
-            cycle
-         end if
-         e_site = energies(i)
-         k = k_first(i) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
-            if ((species(i) == sp1 .and. neighbor_species(k) == sp2) .or. &
-                (species(i) == sp2 .and. neighbor_species(k) == sp1)) then
-               continue
-            else
+      if (.not. do_forces) then
+         !$omp parallel do default(none) schedule(dynamic, 64) &
+         !$omp shared(n_sites, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, rcut, buffer, pi, &
+         !$omp        n_sparse, pref, inv_s2, Qs, energies, use_tab, tab_n, tab_inv_h, gh) &
+         !$omp private(i, j, k, fcut, e_site, r, m, b, rb, gs, hs, kb)
+         do i = 1, n_sites
+            if (species(i) /= sp1 .and. species(i) /= sp2) then
                cycle
             end if
-            if (rjs(k) < rcut) then
-               if (rjs(k) < rcut - buffer) then
+            m = 0
+            k = k_first(i) + 1
+            do j = 2, n_neigh(i)
+               k = k + 1
+               if ((species(i) == sp1 .and. neighbor_species(k) == sp2) .or. &
+                   (species(i) == sp2 .and. neighbor_species(k) == sp1)) then
+                  continue
+               else
+                  cycle
+               end if
+               if (rjs(k) < rcut) then
+                  m = m + 1
+                  kb(m) = k
+                  rb(m) = rjs(k)
+               end if
+            end do
+            if (m == 0) then
+               cycle
+            end if
+            if (use_tab) then
+               call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+            else
+               call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+            end if
+            e_site = energies(i)
+            do b = 1, m
+               r = rb(b)
+               if (r < rcut - buffer) then
                   fcut = 1.d0
                else
-                  fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
+                  fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
                end if
-               do s = 1, n_sparse
-                  e_site = e_site + delta**2*alphas(s)*cutoff(s)*fcut* &
-                           dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)
-               end do
-            end if
+               e_site = e_site + fcut*gs(b)
+            end do
+            energies(i) = e_site
          end do
-         energies(i) = e_site
-      end do
-      !$omp end parallel do
+         !$omp end parallel do
+      end if
 
-!   Force calculation. A pair pushes only its own site, so sites run in
+!   Energies and forces. A pair adds to its own site only, so sites run in
 !   parallel. The virial is one sum over every pair, and each of its nine
 !   components is a running sum of its own: a block of sites at a time, each
-!   pair's forces are formed in parallel, then each component is summed by one
+!   pair's force is formed in parallel, then each component is summed by one
 !   thread in pair order, with the same expression as the serial loop, so the
 !   result does not depend on the thread count. With one thread the virial is
-!   summed as the forces are formed: storing them costs more memory traffic
-!   than computing them.
+!   summed as the forces are formed.
       if (do_forces) then
          forces = 0.d0
          virial = 0.d0
@@ -1454,6 +1508,7 @@ contains
                if (species(i) /= sp1 .and. species(i) /= sp2) then
                   cycle
                end if
+               m = 0
                k = k_first(i) + 1
                do j = 2, n_neigh(i)
                   k = k + 1
@@ -1464,47 +1519,63 @@ contains
                      cycle
                   end if
                   if (rjs(k) < rcut) then
-                     if (rjs(k) < rcut - buffer) then
-                        fcut = 1.d0
-                        dfcut = 0.d0
-                     else
-                        fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
-                        dfcut = pi/2.d0/buffer*dsin(pi*(rjs(k) - rcut + buffer)/buffer)
-                     end if
-                     do s = 1, n_sparse
-                        this_force(1:3) = -2.d0*delta**2*alphas(s)*cutoff(s)* &
-                                          dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)* &
-                                          xyz(1:3, k)/rjs(k)*((rjs(k) - Qs(s))/sigma**2*fcut + dfcut)
-                        forces(1:3, i) = forces(1:3, i) + this_force(1:3)
-                        do k1 = 1, 3
-                           do k2 = 1, 3
-                              virial(k1, k2) = virial(k1, k2) - 0.5d0*(this_force(k1)*xyz(k2, k) + this_force(k2)*xyz(k1, k))
-                           end do
-                        end do
-                     end do
+                     m = m + 1
+                     kb(m) = k
+                     rb(m) = rjs(k)
                   end if
                end do
+               if (m == 0) then
+                  cycle
+               end if
+               if (use_tab) then
+                  call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+               else
+                  call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+               end if
+               e_site = energies(i)
+               do b = 1, m
+                  k = kb(b)
+                  r = rb(b)
+                  if (r < rcut - buffer) then
+                     fcut = 1.d0
+                     dfcut = 0.d0
+                  else
+                     fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
+                     dfcut = pi/2.d0/buffer*dsin(pi*(r - rcut + buffer)/buffer)
+                  end if
+                  e_site = e_site + fcut*gs(b)
+                  fscal = -2.d0*(inv_s2*fcut*hs(b) + dfcut*gs(b))/r
+                  this_force(1:3) = fscal*xyz(1:3, k)
+                  forces(1:3, i) = forces(1:3, i) + this_force(1:3)
+                  do k1 = 1, 3
+                     do k2 = 1, 3
+                        virial(k1, k2) = virial(k1, k2) - 0.5d0*(this_force(k1)*xyz(k2, k) + this_force(k2)*xyz(k1, k))
+                     end do
+                  end do
+               end do
+               energies(i) = e_site
             end do
          else
-            allocate (pforce(1:3, 1:n_sparse, 1:max(block_pairs, maxval(n_neigh(1:n_sites)))))
-            allocate (active(1:size(pforce, 3)))
+            allocate (pforce(1:3, 1:max(block_pairs, maxval(n_neigh(1:n_sites)))))
+            allocate (active(1:size(pforce, 2)))
             ib = 1
             do while (ib <= n_sites)
                ie = ib
                do while (ie < n_sites)
-                  if (k_first(ie + 1) + n_neigh(ie + 1) - k_first(ib) > size(pforce, 3)) exit
+                  if (k_first(ie + 1) + n_neigh(ie + 1) - k_first(ib) > size(pforce, 2)) exit
                   ie = ie + 1
                end do
                k0 = k_first(ib)
                active(1:k_first(ie) + n_neigh(ie) - k0) = .false.
                !$omp parallel do default(none) schedule(dynamic, 16) &
                !$omp shared(ib, ie, k0, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, xyz, rcut, buffer, &
-               !$omp        pi, n_sparse, delta, alphas, cutoff, Qs, sigma, forces, pforce, active) &
-               !$omp private(i, j, k, s, fcut, dfcut, this_force)
+               !$omp        pi, n_sparse, pref, inv_s2, Qs, forces, energies, pforce, active, use_tab, tab_n, tab_inv_h, gh) &
+               !$omp private(i, j, k, fcut, dfcut, this_force, e_site, r, fscal, m, b, rb, gs, hs, kb)
                do i = ib, ie
                   if (species(i) /= sp1 .and. species(i) /= sp2) then
                      cycle
                   end if
+                  m = 0
                   k = k_first(i) + 1
                   do j = 2, n_neigh(i)
                      k = k + 1
@@ -1515,28 +1586,43 @@ contains
                         cycle
                      end if
                      if (rjs(k) < rcut) then
-                        active(k - k0) = .true.
-                        if (rjs(k) < rcut - buffer) then
-                           fcut = 1.d0
-                           dfcut = 0.d0
-                        else
-                           fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
-                           dfcut = pi/2.d0/buffer*dsin(pi*(rjs(k) - rcut + buffer)/buffer)
-                        end if
-                        do s = 1, n_sparse
-                           this_force(1:3) = -2.d0*delta**2*alphas(s)*cutoff(s)* &
-                                             dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)* &
-                                             xyz(1:3, k)/rjs(k)*((rjs(k) - Qs(s))/sigma**2*fcut + dfcut)
-                           forces(1:3, i) = forces(1:3, i) + this_force(1:3)
-                           pforce(1:3, s, k - k0) = this_force(1:3)
-                        end do
+                        m = m + 1
+                        kb(m) = k
+                        rb(m) = rjs(k)
                      end if
                   end do
+                  if (m == 0) then
+                     cycle
+                  end if
+                  if (use_tab) then
+                     call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+                  else
+                     call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+                  end if
+                  e_site = energies(i)
+                  do b = 1, m
+                     k = kb(b)
+                     r = rb(b)
+                     active(k - k0) = .true.
+                     if (r < rcut - buffer) then
+                        fcut = 1.d0
+                        dfcut = 0.d0
+                     else
+                        fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
+                        dfcut = pi/2.d0/buffer*dsin(pi*(r - rcut + buffer)/buffer)
+                     end if
+                     e_site = e_site + fcut*gs(b)
+                     fscal = -2.d0*(inv_s2*fcut*hs(b) + dfcut*gs(b))/r
+                     this_force(1:3) = fscal*xyz(1:3, k)
+                     forces(1:3, i) = forces(1:3, i) + this_force(1:3)
+                     pforce(1:3, k - k0) = this_force(1:3)
+                  end do
+                  energies(i) = e_site
                end do
                !$omp end parallel do
                !$omp parallel do default(none) schedule(static, 1) &
-               !$omp shared(ib, ie, k0, n_neigh, k_first, n_sparse, pforce, active, xyz, virial) &
-               !$omp private(c, k1, k2, j, k, s, v)
+               !$omp shared(ib, ie, k0, n_neigh, k_first, pforce, active, xyz, virial) &
+               !$omp private(c, k1, k2, j, k, v)
                do c = 1, 9
                   k1 = (c - 1)/3 + 1
                   k2 = c - 3*(k1 - 1)
@@ -1546,9 +1632,7 @@ contains
                         cycle
                      end if
                      k = k0 + j
-                     do s = 1, n_sparse
-                        v = v - 0.5d0*(pforce(k1, s, j)*xyz(k2, k) + pforce(k2, s, j)*xyz(k1, k))
-                     end do
+                     v = v - 0.5d0*(pforce(k1, j)*xyz(k2, k) + pforce(k2, j)*xyz(k1, k))
                   end do
                   virial(k1, k2) = v
                end do
@@ -1560,7 +1644,7 @@ contains
 !     Half contribution to the virial for pair potentials
          virial = 0.5d0*virial
       end if
-      deallocate (k_first)
+      deallocate (k_first, pref, rb, gs, hs, kb)
 
       if (do_timing) then
          call cpu_time(time2)

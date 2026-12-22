@@ -240,12 +240,12 @@ footer {
 <header class="masthead">
 <p class="eyebrow">TurboGAP &middot; keyword reference</p>
 <h1>Keywords</h1>
-<p class="lede">374 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
+<p class="lede">375 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
 </header>
 <nav class="rail" aria-label="Groups">
 <p class="railhead">the input file</p>
 <a href="#general"><span>General</span><span class="n">60</span></a>
-<a href="#run-control"><span>Run control</span><span class="n">20</span></a>
+<a href="#run-control"><span>Run control</span><span class="n">21</span></a>
 <a href="#molecular-dynamics"><span>Molecular dynamics</span><span class="n">23</span></a>
 <a href="#nested-sampling"><span>Nested sampling</span><span class="n">6</span></a>
 <a href="#monte-carlo"><span>Monte Carlo</span><span class="n">35</span></a>
@@ -915,6 +915,15 @@ footer {
 <td class="mo">all</td>
 <td class="de">How heavily the lattice degrees of freedom count against the atomic ones in a gd-box relaxation. The lattice is optimized in the scaled variable gd_box_weight*sqrt(n_sites)*A*diag(1/|a0|,1/|b0|,1/|c0|), which is what lets one step length serve both blocks. Larger values make the cell move more slowly than the atoms.</td>
 <td class="dp"><span class="dep">needs <code>optimize</code></span><span class="dep">see <code>optimize</code></span><span class="dep">see <code>max_opt_step</code></span></td>
+</tr>
+<tr data-h="interpolation_tables interpolate the distance_2b sums from a table built once per descriptor instead of summing over the sparse points for every pair. a table further than 1e-10 of its largest value from the exact sums is not used. energies and forces move by ~1e-8 relative." data-m="predict md mc soap ipi">
+<td class="kw"><code>interpolation_tables</code></td>
+<td class="ty">logical</td>
+<td class="df"><code>false</code></td>
+<td class="un"></td>
+<td class="mo">all</td>
+<td class="de">Interpolate the distance_2b sums from a table built once per descriptor instead of summing over the sparse points for every pair. A table further than 1e-10 of its largest value from the exact sums is not used. Energies and forces move by ~1e-8 relative.</td>
+<td class="dp"></td>
 </tr>
 <tr data-h="max_opt_step largest distance any atom may move in one gradient-descent step. the step size is chosen so that the biggest displacement equals this." data-m="predict md mc soap ipi">
 <td class="kw"><code>max_opt_step</code></td>

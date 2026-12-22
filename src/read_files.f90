@@ -2552,6 +2552,15 @@ contains
          read (unit, *, iostat=iostatus) cjunk, cjunk, params%soap_contract
          call check_iostatus(iostatus, keyword)
          if (rank == 0) call print_parameter("soap_contract", params%soap_contract)
+         !> @kw interpolation_tables
+         !> Interpolate the distance_2b sums from a table built once per descriptor instead of
+         !> summing over the sparse points for every pair. A table further than 1e-10 of its largest
+         !> value from the exact sums is not used. Energies and forces move by ~1e-8 relative.
+      else if (keyword == 'interpolation_tables') then
+         backspace (unit)
+         read (unit, *, iostat=iostatus) cjunk, cjunk, params%interpolation_tables
+         call check_iostatus(iostatus, keyword)
+         if (rank == 0) call print_parameter("interpolation_tables", params%interpolation_tables)
          !> @kw do_derivatives_fd
          !> Compute the descriptor derivatives by finite differences instead of analytically. A
          !> correctness check on the analytic route, far slower, and not meant for production.

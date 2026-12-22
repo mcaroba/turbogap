@@ -898,6 +898,14 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
+         write (*, '(A)') '  interpolation_tables                 [logical, default false]'
+         write (*, '(A)') '      Interpolate the distance_2b sums from a table built once per'
+         write (*, '(A)') '      descriptor instead of summing over the sparse points for every pair.'
+         write (*, '(A)') '      A table further than 1e-10 of its largest value from the exact sums'
+         write (*, '(A)') '      is not used. Energies and forces move by ~1e-8 relative.'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
          write (*, '(A)') '  max_opt_step                         [real, default 0.1, A]'
          write (*, '(A)') '      Largest distance any atom may move in one gradient-descent step. The'
          write (*, '(A)') '      step size is chosen so that the biggest displacement equals this.'

@@ -29,6 +29,7 @@ module turbogap_setup
 !  The GPU soap_turbo predates this switch, so only the host build sets it.
    use soap_turbo_radial, only: legacy_filter_seed
 #endif
+   use gap_2b_sums, only: interpolation_tables_on
    use local_prop
    use adaptive_time
    use electronic_stopping
@@ -300,6 +301,7 @@ contains
 #ifndef _GPU
       legacy_filter_seed = params%soap_radial_legacy_filter
 #endif
+      interpolation_tables_on = params%interpolation_tables
 
 ! Make randomized initial velocities (and any other use of random_number)
 ! reproducible when the input asks for it, so runs can be compared.

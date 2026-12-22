@@ -6,10 +6,10 @@ keyword in `src/read_files.f90` and regenerate with `make docs`.
 
 ## Contents
 
-**The input file** &mdash; 315 keywords
+**The input file** &mdash; 316 keywords
 
 - [General](#general) (60)
-- [Run control](#run-control) (20)
+- [Run control](#run-control) (21)
 - [Molecular dynamics](#molecular-dynamics) (23)
 - [Nested sampling](#nested-sampling) (6)
 - [Monte Carlo](#monte-carlo) (35)
@@ -116,6 +116,7 @@ What is computed, and how a relaxation is driven.
 | `f_tol` | real | `0.01` | eV/A | all | Convergence threshold on the largest force component during a relaxation. | needs `optimize`; see `e_tol`; see `p_tol` |
 | `gamma0` | real |  |  | all | **Accepted and ignored.** The gradient-descent prefactor this once scaled. The step is now taken from max_opt_step and the largest force, so the value is read and discarded. | see `max_opt_step` |
 | `gd_box_weight` | real | `2.0` |  | all | How heavily the lattice degrees of freedom count against the atomic ones in a gd-box relaxation. The lattice is optimized in the scaled variable gd_box_weight*sqrt(n_sites)*A*diag(1/\|a0\|,1/\|b0\|,1/\|c0\|), which is what lets one step length serve both blocks. Larger values make the cell move more slowly than the atoms. | needs `optimize`; see `optimize`; see `max_opt_step` |
+| `interpolation_tables` | logical | `false` |  | all | Interpolate the distance_2b sums from a table built once per descriptor instead of summing over the sparse points for every pair. A table further than 1e-10 of its largest value from the exact sums is not used. Energies and forces move by ~1e-8 relative. |  |
 | `max_opt_step` | real | `0.1` | A | all | Largest distance any atom may move in one gradient-descent step. The step size is chosen so that the biggest displacement equals this. | needs `optimize` |
 | `max_opt_step_eps` | real |  |  | all | **Accepted and ignored.** Largest strain any cell vector could take in one step of the old alternating cell relaxation. gd-box now relaxes positions and lattice together in one preconditioned descent with a single step length, taken from max_opt_step, so this is read and discarded. Use gd_box_weight to change how far the cell moves per step. | see `max_opt_step`; see `gd_box_weight` |
 | `optimize` | string | `vv` |  | md, mc | How the geometry is driven: "vv" for velocity-Verlet dynamics, "gd" for gradient descent on the positions, "gd-box" to relax the cell as well, and "gd-box-ortho" to relax the cell keeping it orthorhombic. Anything else aborts the run. |  |
