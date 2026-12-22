@@ -132,12 +132,65 @@ extern "C" void gpu_get_cnk(double* radial_exp_coeff_d, hipDoubleComplex* angula
   }
 }
 
-static void cuda_get_plm_arrays_one(double* plm_array_global_d, int kmax, int lmax, double* thetas_d, int n_atom_pairs,
+// trig_d(k, 1:4) = (cos theta, sin theta, cos phi, sin phi), k fastest, for the
+// expansion and the rotation back to Cartesian. From the pair vector, the poles as
+// the neighbours list has them (|z| >= r: theta 0 or pi; the central pair 0) and
+// phi = 0 where rho = 0, as on the host; without the vectors, from the angles.
+extern "C" void gpu_soap_pair_trig(int n_atom_pairs, double* rjs_d, double* xyz_d, double* thetas_d, double* phis_d, double* trig_d,
+                                   hipStream_t* stream) {
+  const long long n = n_atom_pairs;
+  if (xyz_d != nullptr) {
+    tg_parallel_for(
+        "turbogap_soap_pair_trig_xyz", n_atom_pairs, stream,
+        TG_LAMBDA(const int k) {
+          double x = xyz_d[3 * k];
+          double y = xyz_d[3 * k + 1];
+          double z = xyz_d[3 * k + 2];
+          double d = rjs_d[k];
+          double rho = sqrt(x * x + y * y);
+          double ct, st, cf, sf;
+          if (d == 0.0) {
+            ct = 1.0;
+            st = 0.0;
+          } else if (fabs(z) >= d) {
+            ct = z > 0.0 ? 1.0 : -1.0;
+            st = 0.0;
+          } else {
+            ct = z / d;
+            st = rho / d;
+          }
+          if (rho == 0.0) {
+            cf = 1.0;
+            sf = 0.0;
+          } else {
+            cf = x / rho;
+            sf = y / rho;
+          }
+          trig_d[k] = ct;
+          trig_d[k + n] = st;
+          trig_d[k + 2 * n] = cf;
+          trig_d[k + 3 * n] = sf;
+        },
+        tpb);
+  } else {
+    tg_parallel_for(
+        "turbogap_soap_pair_trig_angles", n_atom_pairs, stream,
+        TG_LAMBDA(const int k) {
+          trig_d[k] = cos(thetas_d[k]);
+          trig_d[k + n] = sin(thetas_d[k]);
+          trig_d[k + 2 * n] = cos(phis_d[k]);
+          trig_d[k + 3 * n] = sin(phis_d[k]);
+        },
+        tpb);
+  }
+}
+
+static void cuda_get_plm_arrays_one(double* plm_array_global_d, int kmax, int lmax, double* cos_thetas_d, int n_atom_pairs,
                                     hipStream_t* stream) {
   tg_parallel_for(
       "turbogap_soap_plm_arrays_one", n_atom_pairs, stream,
       TG_LAMBDA(const int k_ij) {
-        double x = cos(thetas_d[k_ij]);
+        double x = cos_thetas_d[k_ij];
         // compute the first 6 polynomials to initialize the recursion series
         plm_array_global_d[k_ij] = 1.0;                                   //plm_array_global_d[  k_ij*kmax]=1.0;
         plm_array_global_d[k_ij + 1 * n_atom_pairs] = x;                  //plm_array_global_d[1+k_ij*kmax]=x;
@@ -168,15 +221,16 @@ static void cuda_get_plm_arrays_one(double* plm_array_global_d, int kmax, int lm
       tpb);
 }
 
-extern "C" void gpu_get_plm_array_global(double* plm_array_global_d, int n_atom_pairs, int kmax, int lmax, double* thetas_d,
+// cos_thetas_d: the first quarter of gpu_soap_pair_trig's trig_d.
+extern "C" void gpu_get_plm_array_global(double* plm_array_global_d, int n_atom_pairs, int kmax, int lmax, double* cos_thetas_d,
                                          hipStream_t* stream) {
   dim3 nblocks = dim3((n_atom_pairs - 1 + tpb) / tpb, 1, 1);
   dim3 nthreads = dim3(tpb, 1, 1);
-  cuda_get_plm_arrays_one(plm_array_global_d, kmax, lmax, thetas_d, n_atom_pairs, stream);
+  cuda_get_plm_arrays_one(plm_array_global_d, kmax, lmax, cos_thetas_d, n_atom_pairs, stream);
 }
 
 
-static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* phis_d, bool* mask_d,
+static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* trig_d, bool* mask_d,
                                    double* atom_sigma_in_d, double* atom_sigma_scaling_d, double rcut, int n_atom_pairs,
                                    int n_species, int lmax, int kmax, double* prefl_global_d, hipDoubleComplex* prefm_global_d,
                                    double* preflm_d, double* plm_array_global_d, hipDoubleComplex* exp_coeff_d,
@@ -186,7 +240,8 @@ static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rj
       TG_LAMBDA(const int k_ij) {
         double xcut = 1.0e-7;
         double rj = rjs_d[k_ij];
-        double phi = phis_d[k_ij];
+        double cos_phi = trig_d[k_ij + 2 * (long long) n_atom_pairs];
+        double sin_phi = trig_d[k_ij + 3 * (long long) n_atom_pairs];
         if (rj < rcut) {
           int i_sp = 1;
           for (i_sp = 1; i_sp <= n_species; i_sp++)
@@ -211,9 +266,9 @@ static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rj
             flm1 = 0.0;
           }
           //  Complex exponential using Euler's formula and Chebyshev recursion
-          double cosm2 = cos(phi);
+          double cosm2 = cos_phi;
           double cosphi2 = 2.0 * cosm2;
-          double sinm2 = -sin(phi);
+          double sinm2 = -sin_phi;
           double cosm1 = 1.0;
           double sinm1 = 0.0;
           hipDoubleComplex loc_prefm;
@@ -293,20 +348,19 @@ static void cuda_get_exp_coeff_one(hipDoubleComplex* eimphi_global_d, double* rj
    */
 
 
-static void cuda_get_exp_coeff_der_one(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* phis_d, bool* mask_d,
-                                       double* atom_sigma_in_d, double* atom_sigma_scaling_d, double rcut, int n_atom_pairs,
-                                       int n_species, int lmax, int kmax, double* prefl_global_d, hipDoubleComplex* prefm_global_d,
-                                       double* preflm_d, double* prefl_global_der_d, double* plm_array_global_d,
-                                       double* plm_array_global_der_d, hipDoubleComplex* exp_coeff_d,
-                                       hipDoubleComplex* eimphi_rad_der_global_d, hipDoubleComplex* eimphi_azi_der_global_d,
-                                       double* plm_array_div_sin, double* plm_array_der_mul_sin,
-                                       hipDoubleComplex* exp_coeff_rad_der_d, hipDoubleComplex* exp_coeff_azi_der_d,
-                                       hipDoubleComplex* exp_coeff_pol_der_d, hipStream_t* stream) {
+static void cuda_get_exp_coeff_der_one(hipDoubleComplex* eimphi_global_d, double* rjs_d, bool* mask_d, double* atom_sigma_in_d,
+                                       double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax,
+                                       int kmax, double* prefl_global_d, hipDoubleComplex* prefm_global_d, double* preflm_d,
+                                       double* prefl_global_der_d, double* plm_array_global_d, double* plm_array_global_der_d,
+                                       hipDoubleComplex* exp_coeff_d, hipDoubleComplex* eimphi_rad_der_global_d,
+                                       hipDoubleComplex* eimphi_azi_der_global_d, double* plm_array_div_sin,
+                                       double* plm_array_der_mul_sin, hipDoubleComplex* exp_coeff_rad_der_d,
+                                       hipDoubleComplex* exp_coeff_azi_der_d, hipDoubleComplex* exp_coeff_pol_der_d,
+                                       hipStream_t* stream) {
   tg_parallel_for(
       "turbogap_soap_exp_coeff_der_one", n_atom_pairs, stream,
       TG_LAMBDA(const int k_ij) {
         double rj = rjs_d[k_ij];
-        /*double phi=phis_d[k_ij];*/
         if (rj < rcut) {
           int i_sp = 1;
           for (i_sp = 1; i_sp <= n_species; i_sp++) {
@@ -389,12 +443,11 @@ static void cuda_get_exp_coeff_der_one(hipDoubleComplex* eimphi_global_d, double
 }
 
 
-static void cuda_get_plm_arrays_der_one(double* plm_array_global_der_d, int kmax, int lmax, double* thetas_d, int n_atom_pairs,
+static void cuda_get_plm_arrays_der_one(double* plm_array_global_der_d, int kmax, int lmax, int n_atom_pairs,
                                         double* plm_array_div_sin, double* plm_array_der_mul_sin, hipStream_t* stream) {
   tg_parallel_for(
       "turbogap_soap_plm_arrays_der_one", n_atom_pairs, stream,
       TG_LAMBDA(const int k_ij) {
-        //double x=cos(thetas_d[k_ij]);
         double part1, part2;
         for (int l = 0; l <= lmax; l++) {
           for (int m = 0; m <= l; m++) {
@@ -442,11 +495,12 @@ static void cuda_get_plm_arrays_der_one(double* plm_array_global_der_d, int kmax
       tpb);
 }
 
-extern "C" void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* phis_d, double* thetas_d,
-                                        bool* mask_d, double* atom_sigma_in_d, double* atom_sigma_scaling_d, double rcut,
-                                        int n_atom_pairs, int n_species, int lmax, int kmax, double* prefl_global_d,
-                                        double* plm_array_global_d, double* plm_array_global_der_d, double* prefl_global_der_d,
-                                        double* preflm_d, hipDoubleComplex* exp_coeff_d, bool c_do_derivatives,
+// trig_d: gpu_soap_pair_trig's, of which cos and sin of phi are read here.
+extern "C" void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* trig_d, bool* mask_d,
+                                        double* atom_sigma_in_d, double* atom_sigma_scaling_d, double rcut, int n_atom_pairs,
+                                        int n_species, int lmax, int kmax, double* prefl_global_d, double* plm_array_global_d,
+                                        double* plm_array_global_der_d, double* prefl_global_der_d, double* preflm_d,
+                                        hipDoubleComplex* exp_coeff_d, bool c_do_derivatives,
                                         hipDoubleComplex* eimphi_rad_der_global_d, hipDoubleComplex* eimphi_azi_der_global_d,
                                         double* plm_array_div_sin, double* plm_array_der_mul_sin,
                                         hipDoubleComplex* exp_coeff_rad_der_d, hipDoubleComplex* exp_coeff_azi_der_d,
@@ -458,21 +512,20 @@ extern "C" void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, doubl
 
   gpuErrchk(hipMallocAsync(&prefm_global_d, n_atom_pairs * (lmax + 1) * sizeof(hipDoubleComplex), stream[0]));
 
-  cuda_get_exp_coeff_one(eimphi_global_d, rjs_d, phis_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs,
+  cuda_get_exp_coeff_one(eimphi_global_d, rjs_d, trig_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs,
                          n_species, lmax, kmax, prefl_global_d, prefm_global_d, preflm_d, plm_array_global_d, exp_coeff_d,
                          stream); //, fact_array_d);
 
 
   if (c_do_derivatives) {
-    cuda_get_plm_arrays_der_one(plm_array_global_der_d, kmax, lmax, thetas_d, n_atom_pairs, plm_array_div_sin,
-                                plm_array_der_mul_sin, stream);
+    cuda_get_plm_arrays_der_one(plm_array_global_der_d, kmax, lmax, n_atom_pairs, plm_array_div_sin, plm_array_der_mul_sin, stream);
 
 
-    cuda_get_exp_coeff_der_one(eimphi_global_d, rjs_d, phis_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs,
-                               n_species, lmax, kmax, prefl_global_d, prefm_global_d, preflm_d, prefl_global_der_d,
-                               plm_array_global_d, plm_array_global_der_d, exp_coeff_d, eimphi_rad_der_global_d,
-                               eimphi_azi_der_global_d, plm_array_div_sin, plm_array_der_mul_sin, exp_coeff_rad_der_d,
-                               exp_coeff_azi_der_d, exp_coeff_pol_der_d, stream);
+    cuda_get_exp_coeff_der_one(eimphi_global_d, rjs_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species,
+                               lmax, kmax, prefl_global_d, prefm_global_d, preflm_d, prefl_global_der_d, plm_array_global_d,
+                               plm_array_global_der_d, exp_coeff_d, eimphi_rad_der_global_d, eimphi_azi_der_global_d,
+                               plm_array_div_sin, plm_array_der_mul_sin, exp_coeff_rad_der_d, exp_coeff_azi_der_d,
+                               exp_coeff_pol_der_d, stream);
   }
 
   /*size_t free, total;
@@ -489,7 +542,8 @@ extern "C" void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, doubl
 // (A_r = c A); lmax+1+l, rho(l) = prefl(l)/prefl(l-1), 0 for l = 0; 2 lmax+2 and +3,
 // cos and sin(phi); 2 lmax+4, 1/s for x^2 <= 0.9, else 0; 2 lmax+5, x = cos(theta).
 // order puts pairs out of rcut (all zeros) and with 1/s first, near-axis pairs last.
-static void cuda_get_contract_rl(double* rl, double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d, double* atom_sigma_in_d,
+// s is the Plm's sqrt(1 - x^2), not trig_d's sin(theta).
+static void cuda_get_contract_rl(double* rl, double* rjs_d, double* trig_d, bool* mask_d, double* atom_sigma_in_d,
                                  double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax,
                                  double* prefl_global_d, hipStream_t* stream) {
   tg_parallel_for(
@@ -505,10 +559,9 @@ static void cuda_get_contract_rl(double* rl, double* rjs_d, double* phis_d, doub
           order[TG_ATOMIC_FETCH_ADD(&counts[0], 1)] = k_ij;
           return;
         }
-        double phi = phis_d[k_ij];
-        rl[k_ij + ld * (2 * lmax + 2)] = cos(phi);
-        rl[k_ij + ld * (2 * lmax + 3)] = sin(phi);
-        double x = cos(thetas_d[k_ij]);
+        rl[k_ij + ld * (2 * lmax + 2)] = trig_d[k_ij + 2 * ld];
+        rl[k_ij + ld * (2 * lmax + 3)] = trig_d[k_ij + 3 * ld];
+        double x = trig_d[k_ij];
         bool pole = x * x > 0.9;
         rl[k_ij + ld * (2 * lmax + 4)] = pole ? 0.0 : 1.0 / sqrt(1.0 - x * x);
         rl[k_ij + ld * (2 * lmax + 5)] = x;
@@ -547,18 +600,18 @@ static void cuda_get_contract_rl(double* rl, double* rjs_d, double* phis_d, doub
 }
 
 // For gpu_soap_pair_contract: A bitwise as gpu_get_exp_coeff_array forms it, and
-// the record rl in place of its derivatives.
-extern "C" void gpu_get_exp_coeff_contract(double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d, double* atom_sigma_in_d,
+// the record rl in place of its derivatives. trig_d: gpu_soap_pair_trig's.
+extern "C" void gpu_get_exp_coeff_contract(double* rjs_d, double* trig_d, bool* mask_d, double* atom_sigma_in_d,
                                            double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax,
                                            int kmax, double* prefl_global_d, double* plm_array_global_d, double* preflm_d,
                                            hipDoubleComplex* exp_coeff_d, double* rl_d, hipStream_t* stream) {
   hipDoubleComplex* prefm_global_d;
   gpuErrchk(hipMallocAsync(&prefm_global_d, n_atom_pairs * (lmax + 1) * sizeof(hipDoubleComplex), stream[0]));
-  cuda_get_exp_coeff_one(nullptr, rjs_d, phis_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species, lmax,
+  cuda_get_exp_coeff_one(nullptr, rjs_d, trig_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species, lmax,
                          kmax, prefl_global_d, prefm_global_d, preflm_d, plm_array_global_d, exp_coeff_d, stream);
   gpuErrchk(
       hipMemsetAsync((int*) (rl_d + (2 * lmax + 6) * (long long) n_atom_pairs) + n_atom_pairs, 0, 2 * sizeof(int), stream[0]));
-  cuda_get_contract_rl(rl_d, rjs_d, phis_d, thetas_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species,
-                       lmax, prefl_global_d, stream);
+  cuda_get_contract_rl(rl_d, rjs_d, trig_d, mask_d, atom_sigma_in_d, atom_sigma_scaling_d, rcut, n_atom_pairs, n_species, lmax,
+                       prefl_global_d, stream);
   gpuErrchk(hipFreeAsync(prefm_global_d, stream[0]));
 }

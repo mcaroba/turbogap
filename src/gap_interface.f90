@@ -172,7 +172,7 @@ contains
       real(dp), allocatable :: energies_dipole(:)
       real(dp), allocatable :: local_properties(:)
       real(dp), allocatable :: local_properties_cart_der(:, :)
-      real(dp), allocatable :: xyz(:, :)
+      real(dp), allocatable, target :: xyz(:, :)
 
       integer, allocatable :: in_to_out_site(:)
       integer, allocatable :: n_neigh(:)
@@ -227,6 +227,9 @@ contains
       type(c_ptr) :: alpha_max_d
       type(c_ptr) :: central_weight_d
       type(c_ptr) :: n_neigh_d
+!     The batch's pair vectors on the device, for get_soap and the forces
+      type(c_ptr) :: xyz_d
+      integer(c_size_t) :: st_xyz
 
       type(c_ptr), intent(inout) :: W_d
       type(c_ptr), intent(inout) :: S_d
@@ -297,6 +300,12 @@ contains
             call gpu_malloc_async(soap_cart_der_d, st_soap_cart_der, gpu_stream)
          end if
 
+!        Once per batch: get_soap takes the angles' sines and cosines from the
+!        pair vectors, and the forces take the virial from the same copy.
+         st_xyz = 3*n_atom_pairs*sizeof(xyz(1, 1))
+         call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
+         call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+
          if (n_sites > 0) then
             call get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
                  thetas, phis, alpha_max_d, alpha_max, l_max, rcut_hard_d, rcut_hard, rcut_soft_d, nf_d, global_scaling_d, &
@@ -307,7 +316,7 @@ contains
                  & soap_cart_der_d, n_neigh_d, W_d, S_d, multiplicity_array_d,&
                  & st_W_d, st_S_d, st_multiplicity_array_d,&
                  & recompute_basis, &
-                 & cublas_handle, gpu_stream, contract)
+                 & cublas_handle, gpu_stream, contract, xyz_d)
 
          end if
 
@@ -350,7 +359,7 @@ contains
                call get_soap_energy_and_forces(n_sparse, soap, soap_cart_der, delta, zeta, 0.d0, &
                                                n_neigh, neighbors_list, xyz, do_forces, do_timing, &
                                                energies, forces, virial, solo_time_soap, &
-                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs)
+                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d)
                l_index_d = soap_l_index_d()
 
             end if
@@ -438,6 +447,7 @@ contains
          call soap_backend_release()
          if (contract) call gpu_soap_expansion_release(gpu_stream)
          call gpu_free_async(soap_d, gpu_stream)
+         call gpu_free_async(xyz_d, gpu_stream)
          if (c_associated(soap_cart_der_d)) call gpu_free_async(soap_cart_der_d, gpu_stream)
 
          if (.not. write_soap) deallocate (soap)
@@ -647,8 +657,9 @@ contains
          allocate (species(1:max_species_multiplicity, 1:n_sites))
          allocate (neighbors_list(1:n_atom_pairs))
          allocate (rjs(1:n_atom_pairs))
-         allocate (thetas(1:n_atom_pairs))
-         allocate (phis(1:n_atom_pairs))
+!        get_soap reads xyz on the device in place of thetas and phis.
+         allocate (thetas(1:0))
+         allocate (phis(1:0))
          allocate (xyz(1:3, 1:n_atom_pairs))
          allocate (mask(1:n_atom_pairs, 1:n_species))
          allocate (in_to_out_site(1:n_all_sites))
@@ -692,8 +703,6 @@ contains
                      j2 = j2 + 1
                      k2 = k2 + 1
                      rjs(k2) = rjs0(k)
-                     phis(k2) = phis0(k)
-                     thetas(k2) = thetas0(k)
                      xyz(1:3, k2) = xyz0(1:3, k)
                      in_to_out_pairs(k2) = k
                      do i3 = 1, n_species

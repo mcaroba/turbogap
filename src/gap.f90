@@ -109,7 +109,7 @@ contains
         n_neigh, neighbors_list, xyz, do_forces, do_timing, &
         energies, forces, virial, solo_time_soap, soap_d, &
         soap_der_d, n_neigh_d,&
-        & n_pairs)
+        & n_pairs, xyz_dev)
       !   soap(1:n_soap, 1:n_sites)
 
       !use mpi
@@ -195,6 +195,8 @@ contains
       type(c_ptr) :: j2_index_d
       type(c_ptr) :: pair_start_d
       type(c_ptr) :: xyz_d
+!     xyz already on the device, the caller's: not uploaded here and not freed
+      type(c_ptr), intent(in), optional :: xyz_dev
       type(c_ptr) :: neighbors_list_d
       type(c_ptr) :: forces_d
       real(dp), intent(inout) :: solo_time_soap
@@ -331,9 +333,13 @@ contains
          n3soap_der = size(soap_der, 3)
          size_soap_der = n1soap_der*n2soap_der*n3soap_der
 
-         st_xyz = size_xyz*sizeof(xyz(1, 1))
-         call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
-         call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         if (present(xyz_dev)) then
+            xyz_d = xyz_dev
+         else
+            st_xyz = size_xyz*sizeof(xyz(1, 1))
+            call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
+            call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         end if
 
          st_forces = size_forces*sizeof(forces(1, 1))
          call gpu_malloc_async(forces_d, st_forces, gpu_stream)
@@ -366,7 +372,7 @@ contains
       call gpu_free_async(kernels_der_d, gpu_stream)
       call gpu_free_async(Qss_d, gpu_stream)
       call gpu_free_async(Qs_copy_d, gpu_stream)
-      call gpu_free_async(xyz_d, gpu_stream)
+      if (.not. present(xyz_dev)) call gpu_free_async(xyz_d, gpu_stream)
       call gpu_free_async(kernels_d, gpu_stream)
       call gpu_free_async(kernels_copy_d, gpu_stream)
 

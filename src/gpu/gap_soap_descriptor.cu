@@ -343,14 +343,17 @@ __global__ void cuda_get_soap_der_two_two(double* soap_d, double* sqrt_dot_p_d, 
 
 
 __global__ void cuda_get_soap_der_thr_one(double3* soap_cart_der_d, double* soap_rad_der_d, double* soap_azi_der_d,
-                                          double* soap_pol_der_d, double* thetas, double* phis, double* rjs, int* k3_index,
-                                          int n_sites, int n_atom_pairs, int n_soap, int k_max, int n_max, int l_max) {
+                                          double* soap_pol_der_d, double* trig, double* rjs, int* k3_index, int n_sites,
+                                          int n_atom_pairs, int n_soap, int k_max, int n_max, int l_max) {
   int k2 = blockIdx.x;
   int tid = threadIdx.x;
   int k3 = k3_index[k2] - 1;
 
-  double my_theta = thetas[k2];
-  double my_phi = phis[k2];
+  // gpu_soap_pair_trig's cos and sin of theta and phi
+  double cos_t = trig[k2];
+  double sin_t = trig[k2 + (long long) n_atom_pairs];
+  double cos_f = trig[k2 + 2 * (long long) n_atom_pairs];
+  double sin_f = trig[k2 + 3 * (long long) n_atom_pairs];
   double my_rj = rjs[k2];
   for (int s = tid; s < n_soap; s = s + tpb) {
     if (k3 != k2) {
@@ -358,20 +361,20 @@ __global__ void cuda_get_soap_der_thr_one(double3* soap_cart_der_d, double* soap
       double my_soap_azi_der = soap_azi_der_d[s + k2 * n_soap];
       double my_soap_pol_der = soap_pol_der_d[s + k2 * n_soap];
       double3 my_soap_cart_der;
-      my_soap_cart_der.x = sin(my_theta) * cos(my_phi) * my_soap_rad_der - cos(my_theta) * cos(my_phi) / my_rj * my_soap_pol_der -
-                           sin(my_phi) / my_rj * my_soap_azi_der;
-      my_soap_cart_der.y = sin(my_theta) * sin(my_phi) * my_soap_rad_der - cos(my_theta) * sin(my_phi) / my_rj * my_soap_pol_der +
-                           cos(my_phi) / my_rj * my_soap_azi_der;
-      my_soap_cart_der.z = cos(my_theta) * my_soap_rad_der + sin(my_theta) / my_rj * my_soap_pol_der;
+      my_soap_cart_der.x =
+          sin_t * cos_f * my_soap_rad_der - cos_t * cos_f / my_rj * my_soap_pol_der - sin_f / my_rj * my_soap_azi_der;
+      my_soap_cart_der.y =
+          sin_t * sin_f * my_soap_rad_der - cos_t * sin_f / my_rj * my_soap_pol_der + cos_f / my_rj * my_soap_azi_der;
+      my_soap_cart_der.z = cos_t * my_soap_rad_der + sin_t / my_rj * my_soap_pol_der;
       soap_cart_der_d[s + k2 * n_soap] = my_soap_cart_der;
     }
   }
 }
 
 __global__ void cuda_get_soap_der_thr_two(double3* soap_cart_der_d, double* soap_rad_der_d, double* soap_azi_der_d,
-                                          double* soap_pol_der_d, double* thetas, double* phis, double* rjs, int* n_neigh_d,
-                                          int* i_k2_start_d, int* k2_i_site_d, int* k3_index_d, int n_sites, int n_atom_pairs,
-                                          int n_soap, int k_max, int n_max, int l_max, int maxneigh) {
+                                          double* soap_pol_der_d, int* n_neigh_d, int* i_k2_start_d, int* k2_i_site_d,
+                                          int* k3_index_d, int n_sites, int n_atom_pairs, int n_soap, int k_max, int n_max,
+                                          int l_max, int maxneigh) {
   int i_site = blockIdx.x;
   int tid = threadIdx.x;
   int my_start = i_k2_start_d[i_site] - 1;
@@ -420,7 +423,7 @@ __global__ void naive_transpose_soap_rad_azi_pol(double* soap_rad_der_d, double*
 
 
 extern "C" void gpu_get_soap_der(double* soap_d, double* sqrt_dot_d, double3* soap_cart_der_d, double* soap_rad_der_d,
-                                 double* soap_azi_der_d, double* soap_pol_der_d, double* thetas_d, double* phis_d, double* rjs_d,
+                                 double* soap_azi_der_d, double* soap_pol_der_d, double* trig_d, double* rjs_d,
                                  double* multiplicity_array_d, hipDoubleComplex* cnk_d, double* radial_exp_coeff_d,
                                  double* radial_exp_coeff_der_d, hipDoubleComplex* angular_exp_coeff_d,
                                  hipDoubleComplex* angular_exp_coeff_rad_der_d, hipDoubleComplex* angular_exp_coeff_azi_der_d,
@@ -481,11 +484,11 @@ extern "C" void gpu_get_soap_der(double* soap_d, double* sqrt_dot_d, double3* so
       tdotoprod_der_rad, tdotoprod_der_azi, tdotoprod_der_pol, k2_i_site_d, n_sites, n_atom_pairs, n_soap, k_max, n_max, l_max);
 
   cuda_get_soap_der_thr_one<<<n_atom_pairs, nthreads, 0, stream[0]>>>(soap_cart_der_d, soap_rad_der_d, soap_azi_der_d,
-                                                                      soap_pol_der_d, thetas_d, phis_d, rjs_d, k3_index_d, n_sites,
+                                                                      soap_pol_der_d, trig_d, rjs_d, k3_index_d, n_sites,
                                                                       n_atom_pairs, n_soap, k_max, n_max, l_max);
-  cuda_get_soap_der_thr_two<<<n_sites, nthreads, 0, stream[0]>>>(
-      soap_cart_der_d, soap_rad_der_d, soap_azi_der_d, soap_pol_der_d, thetas_d, phis_d, rjs_d, n_neigh_d, i_k2_start_d,
-      k2_i_site_d, k3_index_d, n_sites, n_atom_pairs, n_soap, k_max, n_max, l_max, maxneigh);
+  cuda_get_soap_der_thr_two<<<n_sites, nthreads, 0, stream[0]>>>(soap_cart_der_d, soap_rad_der_d, soap_azi_der_d, soap_pol_der_d,
+                                                                 n_neigh_d, i_k2_start_d, k2_i_site_d, k3_index_d, n_sites,
+                                                                 n_atom_pairs, n_soap, k_max, n_max, l_max, maxneigh);
   hipFreeAsync(tdotoprod_der_rad, stream[0]);
   hipFreeAsync(tdotoprod_der_azi, stream[0]);
   hipFreeAsync(tdotoprod_der_pol, stream[0]);
@@ -544,8 +547,7 @@ struct soap_expansion {
   hipDoubleComplex* ang_azi_d;
   hipDoubleComplex* ang_pol_d;
   double* rjs_d;
-  double* thetas_d;
-  double* phis_d;
+  double* trig_d;
   int* k2_i_site_d;
   int* k2_start_d;
   int* n_neigh_d;
@@ -574,10 +576,9 @@ static soap_expansion kept = {};
 extern "C" void gpu_soap_keep_expansion(double* soap_d, double* sqrt_dot_d, hipDoubleComplex* cnk_d, double* rad_d,
                                         double* rad_der_d, hipDoubleComplex* ang_d, hipDoubleComplex* ang_rad_d,
                                         hipDoubleComplex* ang_azi_d, hipDoubleComplex* ang_pol_d, double* rl_d, double* preflm_d,
-                                        double* rjs_d, double* thetas_d, double* phis_d, int* k2_i_site_d, int* k2_start_d,
-                                        int* n_neigh_d, double* multiplicity_d, bool* skip_soap_component_d, double rcut_max,
-                                        int n_sites, int n_pairs, int n_soap, int k_max, int n_max, int l_max,
-                                        hipStream_t* stream) {
+                                        double* rjs_d, double* trig_d, int* k2_i_site_d, int* k2_start_d, int* n_neigh_d,
+                                        double* multiplicity_d, bool* skip_soap_component_d, double rcut_max, int n_sites,
+                                        int n_pairs, int n_soap, int k_max, int n_max, int l_max, hipStream_t* stream) {
   kept = {};
   kept.soap_d = soap_d;
   kept.sqrt_dot_d = sqrt_dot_d;
@@ -589,8 +590,7 @@ extern "C" void gpu_soap_keep_expansion(double* soap_d, double* sqrt_dot_d, hipD
   kept.ang_azi_d = ang_azi_d;
   kept.ang_pol_d = ang_pol_d;
   kept.rjs_d = rjs_d;
-  kept.thetas_d = thetas_d;
-  kept.phis_d = phis_d;
+  kept.trig_d = trig_d;
   kept.k2_i_site_d = k2_i_site_d;
   kept.k2_start_d = k2_start_d;
   kept.n_neigh_d = n_neigh_d;
@@ -627,9 +627,8 @@ extern "C" void gpu_soap_keep_expansion(double* soap_d, double* sqrt_dot_d, hipD
 
 extern "C" void gpu_soap_expansion_release(hipStream_t* stream) {
   // All but index_d and tab_d came from gpu_malloc_async and leave its ledger here.
-  void* owned[] = {kept.sqrt_dot_d, kept.cnk_d,     kept.rad_d,       kept.rad_der_d,  kept.ang_d,
-                   kept.ang_rad_d,  kept.ang_azi_d, kept.ang_pol_d,   kept.rl_d,       kept.rjs_d,
-                   kept.thetas_d,   kept.phis_d,    kept.k2_i_site_d, kept.k2_start_d, kept.n_neigh_d};
+  void* owned[] = {kept.sqrt_dot_d, kept.cnk_d, kept.rad_d, kept.rad_der_d, kept.ang_d,       kept.ang_rad_d,  kept.ang_azi_d,
+                   kept.ang_pol_d,  kept.rl_d,  kept.rjs_d, kept.trig_d,    kept.k2_i_site_d, kept.k2_start_d, kept.n_neigh_d};
   for (void* p : owned)
     if (p)
       cuda_free_async(&p, stream);
@@ -934,12 +933,14 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
           f_azi *= Pi;
           f_pol *= Pi;
         }
-        double theta = e.thetas_d[k2];
-        double phi = e.phis_d[k2];
+        double cos_t = e.trig_d[k2];
+        double sin_t = e.trig_d[k2 + (long long) n_pairs];
+        double cos_f = e.trig_d[k2 + 2 * (long long) n_pairs];
+        double sin_f = e.trig_d[k2 + 3 * (long long) n_pairs];
         double rj = e.rjs_d[k2];
-        pair_d[3 * k2] = sign * (sin(theta) * cos(phi) * f_rad - cos(theta) * cos(phi) / rj * f_pol - sin(phi) / rj * f_azi);
-        pair_d[3 * k2 + 1] = sign * (sin(theta) * sin(phi) * f_rad - cos(theta) * sin(phi) / rj * f_pol + cos(phi) / rj * f_azi);
-        pair_d[3 * k2 + 2] = sign * (cos(theta) * f_rad + sin(theta) / rj * f_pol);
+        pair_d[3 * k2] = sign * (sin_t * cos_f * f_rad - cos_t * cos_f / rj * f_pol - sin_f / rj * f_azi);
+        pair_d[3 * k2 + 1] = sign * (sin_t * sin_f * f_rad - cos_t * sin_f / rj * f_pol + cos_f / rj * f_azi);
+        pair_d[3 * k2 + 2] = sign * (cos_t * f_rad + sin_t / rj * f_pol);
       },
       tpb);
   hipFreeAsync(part_d, stream[0]);

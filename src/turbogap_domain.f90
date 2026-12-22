@@ -1082,18 +1082,13 @@ contains
 !  Make every rank's copy of the per-site properties whole. Replicated data:
 !  each rank computed its own sites and left zeros elsewhere, so a sum is the
 !  whole reduction; rank 0 sums and broadcasts.
-!  The distance within which the list builds form pair angles: SOAP's reach on
-!  the device; 0 on the host, where get_gap_soap forms them as needed.
+!  The distance within which the list builds form pair angles: none, since
+!  both get_soap take sines and cosines from the pair vectors and the host
+!  get_gap_soap forms angles for its other readers.
    pure real(dp) function list_angle_cutoff(model)
       type(model_t), intent(in) :: model
-      integer :: k
 
       list_angle_cutoff = 0.d0
-#ifdef _GPU
-      do k = 1, model%n_soap_turbo
-         list_angle_cutoff = max(list_angle_cutoff, model%soap_turbo_hypers(k)%rcut_max)
-      end do
-#endif
    end function list_angle_cutoff
 
    subroutine domain_complete_sites(dom, comm, res, state, params, model, time)

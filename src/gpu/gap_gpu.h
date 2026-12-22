@@ -53,38 +53,39 @@ void gpu_get_cnk(double* radial_exp_coeff_d, hipDoubleComplex* angular_exp_coeff
                  double* atom_sigma_r_d, double* atom_sigma_t_d, double* rcut_hard_d, double* central_weight_d, int* species_d,
                  int* i_beg_d, int* i_end_d, int radial_enhancement, int* species_multiplicity_d, double* W_d, double* S_d,
                  int size_species_1, hipStream_t* stream);
-void gpu_get_plm_array_global(double* plm_array_global_d, int n_atom_pairs, int kmax, int lmax, double* thetas_d,
+void gpu_soap_pair_trig(int n_atom_pairs, double* rjs_d, double* xyz_d, double* thetas_d, double* phis_d, double* trig_d,
+                        hipStream_t* stream);
+void gpu_get_plm_array_global(double* plm_array_global_d, int n_atom_pairs, int kmax, int lmax, double* cos_thetas_d,
                               hipStream_t* stream);
-void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d,
+void gpu_get_exp_coeff_array(hipDoubleComplex* eimphi_global_d, double* rjs_d, double* trig_d, bool* mask_d,
                              double* atom_sigma_in_d, double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species,
                              int lmax, int kmax, double* prefl_global_d, double* plm_array_global_d, double* plm_array_global_der_d,
                              double* prefl_global_der_d, double* preflm_d, hipDoubleComplex* exp_coeff_d, bool c_do_derivatives,
                              hipDoubleComplex* eimphi_rad_der_global_d, hipDoubleComplex* eimphi_azi_der_global_d,
                              double* plm_array_div_sin, double* plm_array_der_mul_sin, hipDoubleComplex* exp_coeff_rad_der_d,
                              hipDoubleComplex* exp_coeff_azi_der_d, hipDoubleComplex* exp_coeff_pol_der_d, hipStream_t* stream);
-void gpu_get_exp_coeff_contract(double* rjs_d, double* phis_d, double* thetas_d, bool* mask_d, double* atom_sigma_in_d,
-                                double* atom_sigma_scaling_d, double rcut, int n_atom_pairs, int n_species, int lmax, int kmax,
-                                double* prefl_global_d, double* plm_array_global_d, double* preflm_d, hipDoubleComplex* exp_coeff_d,
-                                double* rl_d, hipStream_t* stream);
+void gpu_get_exp_coeff_contract(double* rjs_d, double* trig_d, bool* mask_d, double* atom_sigma_in_d, double* atom_sigma_scaling_d,
+                                double rcut, int n_atom_pairs, int n_species, int lmax, int kmax, double* prefl_global_d,
+                                double* plm_array_global_d, double* preflm_d, hipDoubleComplex* exp_coeff_d, double* rl_d,
+                                hipStream_t* stream);
 
 // ---- gap_soap_descriptor.cu
 void gpu_get_sqrt_dot_p(double* sqrt_dot_d, double* soap_d, double* multiplicity_array_d, hipDoubleComplex* cnk_d,
                         bool* skip_soap_component_d, int n_sites, int n_soap, int n_max, int l_max, hipStream_t* stream);
 void gpu_get_soap_der(double* soap_d, double* sqrt_dot_d, double3* soap_cart_der_d, double* soap_rad_der_d, double* soap_azi_der_d,
-                      double* soap_pol_der_d, double* thetas_d, double* phis_d, double* rjs_d, double* multiplicity_array_d,
-                      hipDoubleComplex* cnk_d, double* radial_exp_coeff_d, double* radial_exp_coeff_der_d,
-                      hipDoubleComplex* angular_exp_coeff_d, hipDoubleComplex* angular_exp_coeff_rad_der_d,
-                      hipDoubleComplex* angular_exp_coeff_azi_der_d, hipDoubleComplex* angular_exp_coeff_pol_der_d, double rcut_max,
-                      int* n_neigh_d, int* i_k2_start_d, int* k2_i_site_d, int* k3_index_d, bool* skip_soap_component_d,
-                      int n_sites, int n_atom_pairs, int n_soap, int k_max, int n_max, int l_max, int maxneigh,
-                      hipStream_t* stream);
+                      double* soap_pol_der_d, double* trig_d, double* rjs_d, double* multiplicity_array_d, hipDoubleComplex* cnk_d,
+                      double* radial_exp_coeff_d, double* radial_exp_coeff_der_d, hipDoubleComplex* angular_exp_coeff_d,
+                      hipDoubleComplex* angular_exp_coeff_rad_der_d, hipDoubleComplex* angular_exp_coeff_azi_der_d,
+                      hipDoubleComplex* angular_exp_coeff_pol_der_d, double rcut_max, int* n_neigh_d, int* i_k2_start_d,
+                      int* k2_i_site_d, int* k3_index_d, bool* skip_soap_component_d, int n_sites, int n_atom_pairs, int n_soap,
+                      int k_max, int n_max, int l_max, int maxneigh, hipStream_t* stream);
 void gpu_soap_normalize(double* soap_d, double* sqrt_dot_d, int n_soap, int n_sites, hipStream_t* stream);
 void gpu_soap_keep_expansion(double* soap_d, double* sqrt_dot_d, hipDoubleComplex* cnk_d, double* rad_d, double* rad_der_d,
                              hipDoubleComplex* ang_d, hipDoubleComplex* ang_rad_d, hipDoubleComplex* ang_azi_d,
-                             hipDoubleComplex* ang_pol_d, double* rl_d, double* preflm_d, double* rjs_d, double* thetas_d,
-                             double* phis_d, int* k2_i_site_d, int* k2_start_d, int* n_neigh_d, double* multiplicity_d,
-                             bool* skip_soap_component_d, double rcut_max, int n_sites, int n_pairs, int n_soap, int k_max,
-                             int n_max, int l_max, hipStream_t* stream);
+                             hipDoubleComplex* ang_pol_d, double* rl_d, double* preflm_d, double* rjs_d, double* trig_d,
+                             int* k2_i_site_d, int* k2_start_d, int* n_neigh_d, double* multiplicity_d, bool* skip_soap_component_d,
+                             double rcut_max, int n_sites, int n_pairs, int n_soap, int k_max, int n_max, int l_max,
+                             hipStream_t* stream);
 void gpu_soap_expansion_release(hipStream_t* stream);
 void gpu_soap_pair_site(int n_sites, int* k2_start_d, int* n_neigh_d, int* k2_i_site_d, hipStream_t* stream);
 void gpu_logical_to_bool(int* logical_d, bool* bool_d, int n, hipStream_t* stream);
