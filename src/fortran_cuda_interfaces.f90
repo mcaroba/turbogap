@@ -746,6 +746,33 @@ MODULE F_B_C
          logical(c_bool), value :: do_derivatives
       end subroutine
 
+      function gpu_list_count(positions_h, do_list_h, species_h, n, lx, ly, lz, mx, my, mz, tol, rcut, n_neigh_h, &
+                              gpu_stream) bind(C, name="gpu_list_count") result(total)
+         use iso_c_binding
+         type(c_ptr), value :: positions_h
+         type(c_ptr), value :: do_list_h
+         type(c_ptr), value :: species_h
+         integer(c_int), value :: n
+         real(c_double), value :: lx
+         real(c_double), value :: ly
+         real(c_double), value :: lz
+         integer(c_int), value :: mx
+         integer(c_int), value :: my
+         integer(c_int), value :: mz
+         real(c_double), value :: tol
+         real(c_double), value :: rcut
+         type(c_ptr), value :: n_neigh_h
+         type(c_ptr) :: gpu_stream
+         integer(c_long_long) :: total
+      end function
+
+      subroutine gpu_list_fill(neighbors_list_d, neighbor_species_d, gpu_stream) bind(C, name="gpu_list_fill")
+         use iso_c_binding
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: neighbor_species_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
       subroutine gpu_soap_batch_build(n_neigh_d, neighbors_list_d, rjs_d, xyz_d, sp_sc_d, mult_sc_d, max_mult, &
                                       ib, ie, jb, n_pairs_in, n_total, central_species, rcut_max, n_species, &
                                       n_sites_out, n_pairs_out, n_all_out, gpu_stream) bind(C, name="gpu_soap_batch_build")

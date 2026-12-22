@@ -70,6 +70,35 @@ module neighbors
 !  The latest build_neighbors_list left this step's rjs and xyz on the host.
    logical, public, save :: geometry_host_valid = .true.
 
+!  The orthorhombic list built on the device (set by gap_backend_gpu, null on the
+!  CPU). A device-only rebuild with no check due skips the host search: n_neigh
+!  comes back, the list stays there and list_host_valid is false. With a check
+!  due both build it and a difference turns the device off for the run.
+   abstract interface
+      subroutine device_list_iface(positions, n_sites, box_l, mx, my, mz, tol, rcut, do_list, species, &
+                                   n_neigh, n_pairs, built, check_list, check_species)
+         import :: dp
+         real(dp), intent(in), target :: positions(:, :)
+         integer, intent(in) :: n_sites
+         real(dp), intent(in) :: box_l(1:3)
+         integer, intent(in) :: mx
+         integer, intent(in) :: my
+         integer, intent(in) :: mz
+         real(dp), intent(in) :: tol
+         real(dp), intent(in) :: rcut
+         logical, intent(in) :: do_list(:)
+         integer, intent(in), target :: species(:)
+         integer, intent(in), optional :: check_list(:)
+         integer, intent(in), optional :: check_species(:)
+         integer, intent(out) :: n_pairs
+         logical, intent(out) :: built
+         integer, intent(inout), target :: n_neigh(:)
+      end subroutine device_list_iface
+   end interface
+   procedure(device_list_iface), pointer, public, save :: device_list_builder => null()
+   logical, public, save :: list_host_valid = .true.
+   logical, public, save :: device_list_ok = .true.
+
 !  Floor on the room made for one site's neighbours, on top of a quarter over
 !  the mean density. Too small only costs the search a second time.
    integer, parameter :: NEIGHBOR_CAP_SLACK = 16
@@ -402,6 +431,9 @@ contains
       logical :: keep_angles
       logical :: skip_geometry
       logical :: species_only
+      logical :: dev_built
+      logical :: dev_check
+      integer :: n_pairs_dev
       real(dp) :: box_l(1:3)
       real(dp) :: t
 !     A candidate rejected on one axis.
@@ -506,10 +538,23 @@ contains
 !   Inline orthorhombic minimum image, in the search and the geometry loop.
       inline_box = is_box_square .and. a_box(1) > 0.d0 .and. b_box(2) > 0.d0 .and. c_box(3) > 0.d0
       box_l = (/a_box(1), b_box(2), c_box(3)/)
+      dev_built = .false.
+      dev_check = .false.
       if (is_box_square .and. (.not. is_box_small) .and. rebuild_neighbors_list) then
          mx = int(a_box(1)/rcut_max)
          my = int(b_box(2)/rcut_max)
          mz = int(c_box(3)/rcut_max)
+!        Only with every angle zero (rcut_angles <= 0): the geometry loop below
+!        then writes no more than the angles, and reads no list.
+         if (associated(device_list_builder) .and. device_list_ok .and. geometry_device_only .and. inline_box &
+             .and. present(rcut_angles)) dev_check = rcut_angles <= 0.d0
+         if (dev_check) then
+            dev_check = geometry_check_due(geometry_generation + 1)
+            if (.not. dev_check) call device_list_builder(positions, n_sites, box_l, mx, my, mz, tol, rcut_max, &
+                                                          do_list, species_supercell, n_neigh, n_pairs_dev, dev_built)
+         end if
+      end if
+      if (is_box_square .and. (.not. is_box_small) .and. rebuild_neighbors_list .and. .not. dev_built) then
 !        The cells as contiguous runs, not linked lists. Each is walked from its
 !        highest index down, the old head-insertion order, so every site's
 !        neighbours keep their order.
@@ -644,7 +689,7 @@ contains
 !   a pair inside rcut has |ds_k| < rcut/w_k for the perpendicular width w_k,
 !   and m_k = floor(w_k/rcut) bins make that less than one bin. Which pairs are
 !   accepted does not change -- this only decides which ones are tested.
-      else if (rebuild_neighbors_list) then
+      else if (rebuild_neighbors_list .and. .not. dev_built) then
          call cell_grid(a_box, b_box, c_box, rcut_max, n_sites_supercell, recip, w_cell, vol, mx, my, mz)
 !        Slack so the bound below can never reject a pair the cutoff test would
 !        have taken. The bound is exact in exact arithmetic; 1.d-10 A is far
@@ -740,6 +785,10 @@ contains
 !   written exactly once, so there is nothing shared between sites here either.
       if (rebuild_neighbors_list) then
          call size_the_list(n_neigh, n_sites, k2_start, n_atom_pairs, neighbors_list)
+         list_host_valid = .not. dev_built
+      end if
+!   A list built on the device stays there; the host keeps its size only.
+      if (rebuild_neighbors_list .and. .not. dev_built) then
          !$omp parallel do default(shared) schedule(static) private(i)
          do i = 1, n_sites
             if (do_list(i)) then
@@ -805,6 +854,7 @@ contains
                   k2 = k2 + 1
                   thetas(k2) = 0.d0
                   phis(k2) = 0.d0
+                  if (dev_built) cycle
                   if (k == 1) then
                      neighbor_species(k2) = species_supercell(i)
                   else
@@ -882,6 +932,13 @@ contains
 
       geometry_calls = geometry_calls + 1
       geometry_host_valid = .not. skip_geometry
+!   With a check due the device builds the list too and compares it with this one.
+      if (dev_check .and. rebuild_neighbors_list) then
+         call device_list_builder(positions, n_sites, box_l, mx, my, mz, tol, rcut_max, do_list, species_supercell, &
+                                  n_neigh, n_pairs_dev, dev_built, check_list=neighbors_list, &
+                                  check_species=neighbor_species)
+         dev_built = .false.
+      end if
       if (rebuild_neighbors_list) geometry_generation = geometry_generation + 1
       geometry_n_pairs = n_atom_pairs
       geometry_n_positions = size(positions, 2)

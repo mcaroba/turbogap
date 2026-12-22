@@ -1,7 +1,8 @@
 // rjs and xyz from the positions, by build_neighbors_list's orthorhombic minimum
-// image operation for operation, so bit for bit. _rn intrinsics keep nvcc from
-// fusing: the host build has no FMA. With check, nothing is written and
-// *mismatch counts the pairs differing from rjs_d / xyz_d in any bit.
+// image operation for operation, so bit for bit. _rn intrinsics fuse nothing the
+// host does not: x86-64 has no FMA; on aarch64 gfortran fuses d + t**2, as
+// add_sq does with TG_HOST_FMA. With check, nothing is written and *mismatch
+// counts the pairs differing from rjs_d / xyz_d in any bit.
 #include "gap_gpu.h"
 #include "gpu_backend.h"
 #include "gpu_common.h"
@@ -9,6 +10,15 @@
 
 #define tpb 64
 #define GEOM_LANES 32
+
+// d + t**2 as the host forms it.
+TG_INLINE_FUNCTION double add_sq(double d, double t) {
+#ifdef TG_HOST_FMA
+  return __fma_rn(t, t, d);
+#else
+  return __dadd_rn(d, __dmul_rn(t, t));
+#endif
+}
 
 TG_INLINE_FUNCTION double geom_component(double rj, double ri, double l) {
   double t = __dsub_rn(rj, ri);
@@ -59,7 +69,7 @@ extern "C" void gpu_pair_geometry(int i_beg, int i_end, int* n_neigh_d, int* nei
             dx = geom_component(positions_d[3 * j], xi, lx);
             dy = geom_component(positions_d[3 * j + 1], yi, ly);
             dz = geom_component(positions_d[3 * j + 2], zi, lz);
-            d = __dadd_rn(__dadd_rn(__dadd_rn(0.0, __dmul_rn(dx, dx)), __dmul_rn(dy, dy)), __dmul_rn(dz, dz));
+            d = add_sq(add_sq(add_sq(0.0, dx), dy), dz);
             d = __dsqrt_rn(d);
           }
           if (check) {

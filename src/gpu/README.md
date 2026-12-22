@@ -35,6 +35,9 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   descriptor whose host table passed its check (`tab2b_get` in `gap_2b_sums.f90`)
   interpolates that table instead of summing its sparse points. The core
   potential's cubic spline, `gpu_spline`/`gpu_spline_der`, lives here.
+- `gap_neighbors.cu` — the orthorhombic neighbour list built on the device,
+  entry for entry as `build_neighbors_list` builds it, for runs where only the
+  device reads the list; checked against the host's on a schedule.
 - `gap_pair_geometry.cu` — the pair distances and vectors of the neighbour
   list, formed from the positions by the host's orthorhombic minimum image,
   bit for bit, so a kept list needs only the positions uploaded.

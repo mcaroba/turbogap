@@ -82,6 +82,9 @@ module gap_backend
    logical, save :: pairs_ready = .false.
 !   The last gap_backend_begin formed rjs and xyz on the device, or matched the host's.
    logical, save :: geometry_was_device = .false.
+!   geometry_generation whose list and neighbor_species device_list_build left
+!   in neighbors_list_d and neighbor_species_d; -1 = none.
+   integer, save :: device_list_generation = -1
 
 contains
 
@@ -90,9 +93,80 @@ contains
 ! empty body. Called once from the driver, straight after gpu_context_init.
    subroutine gap_backend_init()
       use gpu_context, only: ctx_stream => gpu_stream
+      use neighbors, only: device_list_builder
       implicit none
       gpu_stream = ctx_stream
+      device_list_builder => device_list_build
    end subroutine gap_backend_init
+
+!   build_neighbors_list's device_list_builder: the list into neighbors_list_d and
+!   neighbor_species_d. With check_list and check_species it is compared with the
+!   host's instead, and a difference turns the device build off for the run.
+   subroutine device_list_build(positions, n_sites, box_l, mx, my, mz, tol, rcut, do_list, species, &
+                                n_neigh, n_pairs, built, check_list, check_species)
+      use neighbors, only: device_list_ok, geometry_generation
+      implicit none
+      real(dp), intent(in), target :: positions(:, :)
+      integer, intent(in) :: n_sites
+      real(dp), intent(in) :: box_l(1:3)
+      integer, intent(in) :: mx
+      integer, intent(in) :: my
+      integer, intent(in) :: mz
+      real(dp), intent(in) :: tol
+      real(dp), intent(in) :: rcut
+      logical, intent(in) :: do_list(:)
+      integer, intent(in), target :: species(:)
+      integer, intent(in), optional :: check_list(:)
+      integer, intent(in), optional :: check_species(:)
+      integer, intent(out) :: n_pairs
+      logical, intent(out) :: built
+      integer, intent(inout), target :: n_neigh(:)
+      integer, allocatable, target :: dl(:)
+      integer, allocatable, target :: nn(:)
+      integer, allocatable, target :: got_list(:)
+      integer, allocatable, target :: got_species(:)
+      integer(c_long_long) :: total
+      integer(c_size_t) :: st
+      logical :: grown
+      logical :: same
+
+      built = .false.
+      n_pairs = 0
+      if (n_sites < 1) return
+      allocate (dl(1:n_sites), nn(1:n_sites))
+      dl = merge(1, 0, do_list(1:n_sites))
+      total = gpu_list_count(c_loc(positions), c_loc(dl), c_loc(species), n_sites, box_l(1), box_l(2), box_l(3), &
+                             mx, my, mz, tol, rcut, c_loc(nn), gpu_stream)
+      st = int(total, c_size_t)*c_int
+      grown = .false.
+      call keep_room(neighbors_list_d, cap_neighbors_list, max(st, int(c_int, c_size_t)), grown)
+      call keep_room(neighbor_species_d, cap_neighbor_species, max(st, int(c_int, c_size_t)), grown)
+      call gpu_list_fill(neighbors_list_d, neighbor_species_d, gpu_stream)
+      if (present(check_list)) then
+         same = all(nn == n_neigh(1:n_sites)) .and. size(check_list) == total .and. size(check_species) >= total
+         if (same .and. total > 0) then
+            allocate (got_list(1:total), got_species(1:total))
+            call cpy_dtoh(neighbors_list_d, c_loc(got_list), st, gpu_stream)
+            call cpy_dtoh(neighbor_species_d, c_loc(got_species), st, gpu_stream)
+            call gpu_stream_sync(gpu_stream)
+            same = all(got_list == check_list(1:total)) .and. all(got_species == check_species(1:total))
+         end if
+         if (.not. same) then
+            device_list_ok = .false.
+            write (*, '(A)') ' <<<< GPU >>>> neighbour list built on the device differs from the host''s; '// &
+               'building it on the host from now on'
+         else
+!           The device holds this generation's list too: nothing to upload.
+            device_list_generation = geometry_generation
+         end if
+         return
+      end if
+      n_neigh(1:n_sites) = nn
+      n_pairs = int(total)
+      built = .true.
+!     build_neighbors_list counts this build as the next generation.
+      device_list_generation = geometry_generation + 1
+   end subroutine device_list_build
 
 ! Upload the neighbour data once for all three contribution calls. The list goes
 ! up when rebuilt; rjs and xyz are formed on the device when build_neighbors_list
@@ -103,7 +177,7 @@ contains
 
       use neighbors, only: geometry_rjs, geometry_list, geometry_positions, geometry_n_pairs, &
                            geometry_n_positions, geometry_inline, geometry_box_l, geometry_generation, geometry_calls, &
-                           geometry_check_due, geometry_host_valid
+                           geometry_check_due, geometry_host_valid, list_host_valid
       implicit none
       type(input_parameters), intent(inout) :: params
       real(dp), intent(in), target :: positions(:, :)
@@ -178,7 +252,14 @@ contains
       own_list = .false.
       if (size(neighbors_list) > 0) own_list = geometry_list == transfer(c_loc(neighbors_list(1)), geometry_list)
       fresh_list = grown .or. .not. own_list .or. list_generation /= geometry_generation
-      if (fresh_list) then
+      if (fresh_list .and. own_list .and. .not. grown .and. device_list_generation == geometry_generation) then
+!        Built on the device for this generation (device_list_build).
+         list_generation = geometry_generation
+      else if (fresh_list) then
+         if (.not. list_host_valid) then
+            write (*, '(A)') ' <<<< GPU >>>> the host has no neighbour list to upload'
+            call turbogap_abort()
+         end if
          call cpy_htod(c_loc(neighbor_species), neighbor_species_d, st_n_atom_pairs_int, gpu_stream)
          call cpy_htod(c_loc(neighbors_list), neighbors_list_d, size_maxnp_bytes, gpu_stream)
          list_generation = geometry_generation
