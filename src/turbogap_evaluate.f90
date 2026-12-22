@@ -115,6 +115,7 @@ contains
       type(neighbors_t), pointer :: tnl
       integer, allocatable :: term_pair(:)
       integer :: tj_end
+      logical :: pair_terms
       character*1024 :: filename
       character*1024 :: temp_string
       real(dp), allocatable :: be_all(:)
@@ -339,41 +340,39 @@ contains
          !       names from src/gap_backend_gpu.f90 and the Makefile picks one.
          call time_start(time%gap)
 
+         pair_terms = model%n_distance_2b > 0 .or. model%n_core_pot > 0 .or. model%n_angle_3b > 0
+         if (pair_terms) call gap_backend_begin(params, gnl%rjs, gnl%xyz, gnl%n_neigh, state%species, &
+                                                gnl%neighbor_species, gnl%neighbors_list, dom%i_beg, dom%i_end, &
+                                                dom%j_beg, gj_end)
+
          if (model%n_distance_2b > 0) then
             call term_list(twob_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_2b_contribution(model%n_distance_2b, model%distance_2b_hypers, &
                                      params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                      dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                      res%this_virial, &
                                      res%energies_2b, res%forces_2b, res%virial_2b, time)
-            call gap_backend_end()
          end if
 
          if (model%n_core_pot > 0) then
             call term_list(core_pot_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_core_pot_contribution(model%n_core_pot, model%core_pot_hypers, &
                                            params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                            dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                            res%this_virial, &
                                            res%energies_core_pot, res%forces_core_pot, res%virial_core_pot, time)
-            call gap_backend_end()
          end if
 
          if (model%n_angle_3b > 0) then
             call term_list(angle_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_3b_contribution(model%n_angle_3b, model%angle_3b_hypers, tnl%neighbors_list, &
                                      params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                      dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                      res%this_virial, &
                                      res%forces, res%energies_3b, res%forces_3b, res%virial_3b, time)
-            call gap_backend_end()
          end if
+
+         if (pair_terms) call gap_backend_end()
 
          call time_end(time%gap)
          !       Communicate all energies and forces here for all
@@ -452,10 +451,11 @@ contains
 
 !     The pair distribution, structure factor, XRD and ND, on the structure and
 !     neighbour list given: this rank's own, or the whole-structure view.
-!     tnl: gnl, or gnl cut at rcut when that is shorter than the GAP terms'
-!     reach. tj_end is its last pair.
+!     tnl: gnl, on the host cut at rcut when shorter than the GAP reach; tj_end
+!     its last pair. The device kernels read the uploaded gnl and skip past rcut.
       subroutine term_list(rcut)
          real(dp), intent(in) :: rcut
+#ifndef _GPU
          if (rcut < rcut_gap - RCUT_ROUNDOFF) then
             call cut_neighbors_list(rcut, dom%i_beg, dom%i_end, gnl%n_neigh, gnl%rjs, gnl%thetas, gnl%phis, gnl%xyz, &
                                     gnl%neighbor_species, gnl%neighbors_list, term_nl%n_neigh, term_nl%rjs, &
@@ -463,10 +463,11 @@ contains
                                     term_nl%neighbors_list, term_pair)
             tnl => term_nl
             tj_end = sum(term_nl%n_neigh(dom%i_beg:dom%i_end))
-         else
-            tnl => gnl
-            tj_end = gj_end
+            return
          end if
+#endif
+         tnl => gnl
+         tj_end = gj_end
       end subroutine term_list
 
       real(dp) function twob_cutoff()
