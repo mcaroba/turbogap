@@ -599,6 +599,7 @@ contains
       logical :: thermo_has_gle
       logical :: thermo_has_md
       logical :: thermo_has_exp
+      logical :: on_interval
 
       thermo_has_gle = (params%thermostat == "gle" .or. params%thermostat == "langevin")
       thermo_has_md = (params%optimize == "vv")
@@ -644,8 +645,10 @@ contains
       else
          open (unit=10, file="thermo.log", status="old", position="append")
       end if
-      if (.not. params%do_mc .and. (md_istep == 0 .or. md_istep == params%md_nsteps &
-                                    .or. modulo(md_istep, params%write_thermo) == 0)) then
+!     Fortran need not short-circuit .and.: no modulo by a zero write_thermo.
+      on_interval = .false.
+      if (params%write_thermo > 0) on_interval = modulo(md_istep, params%write_thermo) == 0
+      if (.not. params%do_mc .and. (md_istep == 0 .or. md_istep == params%md_nsteps .or. on_interval)) then
          !       Organize this better so that the user can have more freedom about what gets printed to thermo.log
          !       There should also be a header preceded by # specifying what gets printed
          if (thermo_has_exp) then
