@@ -34,6 +34,7 @@ module neighbors
 !  int64 for the bin-count product in cell_grid, which overflows the default
 !  kind before any real cell needs that many bins.
    use, intrinsic :: iso_fortran_env, only: int64
+   use, intrinsic :: iso_c_binding, only: c_loc, c_intptr_t
 #ifdef _GPU
    use mpi
 #endif
@@ -47,6 +48,20 @@ module neighbors
 !  Most central sites in one GPU SOAP batch: the device waits for the first
 !  batch's host preparation, so smaller ones start it sooner.
    integer, parameter :: SOAP_BATCH_SITES = 8192
+
+!  What build_neighbors_list's last call formed rjs and xyz from, for the device
+!  to form them itself (gap_backend_gpu.f90). geometry_inline: the orthorhombic
+!  minimum image in a box of sides geometry_box_l, not get_distance. Addresses
+!  are integers (0 for none): a type(c_ptr) module variable breaks gfortran 11.
+   integer(c_intptr_t), public, save :: geometry_rjs = 0
+   integer(c_intptr_t), public, save :: geometry_list = 0
+   integer(c_intptr_t), public, save :: geometry_positions = 0
+   integer, public, save :: geometry_n_pairs = 0
+   integer, public, save :: geometry_n_positions = 0
+   logical, public, save :: geometry_inline = .false.
+   real(dp), public, save :: geometry_box_l(1:3) = 0.d0
+   integer, public, save :: geometry_generation = 0
+   integer, public, save :: geometry_calls = 0
 
 !  Floor on the room made for one site's neighbours, on top of a quarter over
 !  the mean density. Too small only costs the search a second time.
@@ -288,7 +303,7 @@ contains
 !     Polar angles only for pairs this close, the ones SOAP reads; absent, for
 !     every pair. The rest get 0.
       real(dp), intent(in), optional :: rcut_angles
-      real(dp), intent(in) :: positions(:, :)
+      real(dp), intent(in), target :: positions(:, :)
 !    integer, intent(in) :: species_multiplicity(:), n_species
       integer, intent(in) :: species_supercell(:)
       integer, intent(in) :: indices(1:3)
@@ -301,7 +316,7 @@ contains
       integer, intent(out) :: n_atom_pairs
 !    logical, allocatable, intent(out) :: mask_species(:,:)
 
-      real(dp), allocatable, intent(inout) :: rjs(:)
+      real(dp), allocatable, intent(inout), target :: rjs(:)
       real(dp), allocatable, intent(inout) :: thetas(:)
       real(dp), allocatable, intent(inout) :: phis(:)
       real(dp), allocatable, intent(inout) :: xyz(:, :)
@@ -309,7 +324,7 @@ contains
       real(dp), intent(inout) :: a_box(1:3)
       real(dp), intent(inout) :: b_box(1:3)
       real(dp), intent(inout) :: c_box(1:3)
-      integer, allocatable, intent(inout) :: neighbors_list(:)
+      integer, allocatable, intent(inout), target :: neighbors_list(:)
       integer, allocatable, intent(inout) :: n_neigh(:)
 !    integer, allocatable, intent(inout) :: species_supercell(:,:)
 
@@ -829,6 +844,19 @@ contains
       end do
       !$omp end parallel do
       deallocate (k2_start)
+
+      geometry_calls = geometry_calls + 1
+      if (rebuild_neighbors_list) geometry_generation = geometry_generation + 1
+      geometry_n_pairs = n_atom_pairs
+      geometry_n_positions = size(positions, 2)
+      geometry_rjs = 0
+      if (n_atom_pairs > 0) geometry_rjs = transfer(c_loc(rjs(1)), geometry_rjs)
+      geometry_list = 0
+      if (n_atom_pairs > 0) geometry_list = transfer(c_loc(neighbors_list(1)), geometry_list)
+      geometry_positions = 0
+      if (size(positions, 2) > 0) geometry_positions = transfer(c_loc(positions(1, 1)), geometry_positions)
+      geometry_inline = inline_box
+      geometry_box_l = box_l
 
       if (do_timing) then
          call get_time(time2)

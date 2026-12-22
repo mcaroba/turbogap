@@ -746,6 +746,24 @@ MODULE F_B_C
          logical(c_bool), value :: do_derivatives
       end subroutine
 
+      subroutine gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, lx, ly, lz, rjs_d, xyz_d, &
+                                   check, mismatch_d, gpu_stream) bind(C, name="gpu_pair_geometry")
+         use iso_c_binding
+         integer(c_int), value :: i_beg
+         integer(c_int), value :: i_end
+         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: positions_d
+         real(c_double), value :: lx
+         real(c_double), value :: ly
+         real(c_double), value :: lz
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: xyz_d
+         logical(c_bool), value :: check
+         type(c_ptr), value :: mismatch_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
       subroutine gpu_get_2b_all(i_beg, i_end, n_pairs, n_desc, desc_int_d, desc_real_d, alphas_d, cutoff_d, Qs_d, &
                                 gh_d, buffer, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, do_forces, energies_d, &
                                 forces_d, virial_d, gpu_stream) &

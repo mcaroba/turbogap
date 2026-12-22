@@ -343,7 +343,7 @@ contains
          pair_terms = model%n_distance_2b > 0 .or. model%n_core_pot > 0 .or. model%n_angle_3b > 0
          if (pair_terms) call gap_backend_begin(params, gnl%rjs, gnl%xyz, gnl%n_neigh, state%species, &
                                                 gnl%neighbor_species, gnl%neighbors_list, dom%i_beg, dom%i_end, &
-                                                dom%j_beg, gj_end)
+                                                dom%j_beg, gj_end, state%positions)
 
          if (model%n_distance_2b > 0) then
             call term_list(twob_cutoff())

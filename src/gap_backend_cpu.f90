@@ -52,9 +52,10 @@ contains
    end subroutine gap_backend_init
 
    subroutine gap_backend_begin(params, rjs, xyz, n_neigh, species, neighbor_species, &
-                                neighbors_list, i_beg, i_end, j_beg, j_end)
+                                neighbors_list, i_beg, i_end, j_beg, j_end, positions)
       implicit none
       type(input_parameters), intent(inout) :: params
+      real(dp), intent(in), target :: positions(:, :)
       real(dp), intent(in), allocatable :: rjs(:)
       real(dp), intent(in), allocatable :: xyz(:, :)
       integer, intent(in), allocatable :: n_neigh(:)
