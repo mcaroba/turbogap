@@ -1658,6 +1658,78 @@ contains
 
    end subroutine
 
+   pure subroutine pol_sums_3b(n, m, q1, q2, q3, Qs, pref, is2, s0, g1, g2, g3)
+!     The pol kernel sums of site_triplets for m triplets, vectorised over the
+!     triplets so each sums in s order. Past the support 1 - r is clamped to 0:
+!     the sums start at +0, so adding those terms changes nothing.
+      implicit none
+      integer, intent(in) :: n
+      integer, intent(in) :: m
+      real(dp), intent(in) :: q1(m)
+      real(dp), intent(in) :: q2(m)
+      real(dp), intent(in) :: q3(m)
+      real(dp), intent(in) :: Qs(:, :)
+      real(dp), intent(in) :: pref(n)
+      real(dp), intent(in) :: is2(3)
+      real(dp), intent(out) :: s0(m)
+      real(dp), intent(out) :: g1(m)
+      real(dp), intent(out) :: g2(m)
+      real(dp), intent(out) :: g3(m)
+
+      real(dp) :: qs1
+      real(dp) :: qs2
+      real(dp) :: qs3
+      real(dp) :: is21
+      real(dp) :: is22
+      real(dp) :: is23
+      real(dp) :: pr
+      real(dp) :: pr20
+      real(dp) :: x1
+      real(dp) :: x2
+      real(dp) :: x3
+      real(dp) :: d1
+      real(dp) :: d2
+      real(dp) :: d3
+      real(dp) :: rr
+      real(dp) :: omr
+      real(dp) :: o3
+      real(dp) :: kd
+      integer :: s
+      integer :: b
+
+      s0(1:m) = 0.d0
+      g1(1:m) = 0.d0
+      g2(1:m) = 0.d0
+      g3(1:m) = 0.d0
+      is21 = is2(1)
+      is22 = is2(2)
+      is23 = is2(3)
+      do s = 1, n
+         qs1 = Qs(s, 1)
+         qs2 = Qs(s, 2)
+         qs3 = Qs(s, 3)
+         pr = pref(s)
+         pr20 = -20.d0*pr
+         !$omp simd private(x1, x2, x3, d1, d2, d3, rr, omr, o3, kd)
+         do b = 1, m
+            x1 = q1(b) - qs1
+            x2 = q2(b) - qs2
+            x3 = q3(b) - qs3
+            d1 = x1*is21
+            d2 = x2*is22
+            d3 = x3*is23
+            rr = dsqrt(x1*d1 + x2*d2 + x3*d3)
+            omr = max(1.d0 - rr, 0.d0)
+            o3 = omr*omr*omr
+            s0(b) = s0(b) + pr*(o3*omr*(4.d0*rr + 1.d0))
+            kd = pr20*o3
+            g1(b) = g1(b) + kd*d1
+            g2(b) = g2(b) + kd*d2
+            g3(b) = g3(b) + kd*d3
+         end do
+      end do
+   end subroutine pol_sums_3b
+
    subroutine get_core_pot_energy_and_forces(rjs, xyz, x, V, yp1, ypn, dVdx2, n_neigh, do_forces, do_timing, species, &
                                              neighbor_species, species1, species2, species_types, energies, forces, &
                                              virial)
@@ -1892,15 +1964,29 @@ contains
 
 !     Triplets whose forces and virial terms are held at once.
       integer, parameter :: block_triplets = 32768
+!     Triplets per call of pol_sums_3b.
+      integer, parameter :: chunk_3b = 64
       real(dp), allocatable :: pref(:)
+      real(dp) :: s2(1:3)
+      real(dp) :: is2(1:3)
 !     Per triplet: the forces on its three atoms, and the two virial sums.
       real(dp), allocatable :: tforce(:, :, :)
       real(dp), allocatable :: tvir(:, :, :)
+!     With the pol kernel, per triplet: its descriptor and its kernel sums.
+      real(dp), allocatable :: tq1(:)
+      real(dp), allocatable :: tq2(:)
+      real(dp), allocatable :: tq3(:)
+      real(dp), allocatable :: ts0(:)
+      real(dp), allocatable :: tg1(:)
+      real(dp), allocatable :: tg2(:)
+      real(dp), allocatable :: tg3(:)
       real(dp) :: time1
       real(dp) :: time2
       real(dp) :: pi
       integer, allocatable :: tatom(:, :)
       integer, allocatable :: k_first(:)
+      integer, allocatable :: near_k(:)
+      integer, allocatable :: near_n(:)
       integer, allocatable :: n_trip(:)
       integer, allocatable :: t_first(:)
       integer :: n_sparse
@@ -1917,6 +2003,10 @@ contains
       integer :: k4
       integer :: ib
       integer :: ie
+      integer :: nt
+      integer :: tb
+      integer :: te
+      logical :: batch_pol
 
       if (do_timing) then
          call cpu_time(time1)
@@ -1954,6 +2044,8 @@ contains
 
       allocate (pref(1:n_sparse))
       pref(1:n_sparse) = 2.d0*delta**2*alphas(1:n_sparse)*cutoff(1:n_sparse)
+      s2(1:3) = sigma(1:3)**2
+      is2(1:3) = 1.d0/s2(1:3)
 
       allocate (k_first(1:n_sites))
       k = 0
@@ -1961,6 +2053,9 @@ contains
          k_first(i) = k
          k = k + n_neigh(i)
       end do
+!   Site i's in-range neighbours in near_k(k_first(i)+1:): threads write disjoint parts.
+      allocate (near_k(1:n_atom_pairs))
+      allocate (near_n(1:n_sites))
 
 !   A site's energy is its own, so sites run in parallel. The forces of a
 !   triplet land on three atoms, and the virial is one sum over all of them:
@@ -1972,7 +2067,8 @@ contains
          !$omp parallel do default(none) schedule(dynamic, 64) shared(n_sites) private(i, t)
          do i = 1, n_sites
             t = 0
-            call site_triplets(i, t)
+            call near_neighbors(i)
+            call site_triplets(i, t, 0)
          end do
          !$omp end parallel do
       else
@@ -1982,6 +2078,7 @@ contains
          allocate (t_first(1:n_sites))
          !$omp parallel do default(none) schedule(dynamic, 64) shared(n_sites, n_trip) private(i)
          do i = 1, n_sites
+            call near_neighbors(i)
             n_trip(i) = count_triplets(i)
          end do
          !$omp end parallel do
@@ -1989,6 +2086,12 @@ contains
          allocate (tforce(1:3, 1:3, 1:t))
          allocate (tvir(1:9, 1:2, 1:t))
          allocate (tatom(1:3, 1:t))
+!     pol kernel: site_triplets stores each triplet's descriptor (phase 1),
+!     pol_sums_3b sums over the sparse points, site_triplets reads them (phase 2).
+         batch_pol = kernel_type == "pol"
+         if (batch_pol) then
+            allocate (tq1(1:t), tq2(1:t), tq3(1:t), ts0(1:t), tg1(1:t), tg2(1:t), tg3(1:t))
+         end if
          ib = 1
          do while (ib <= n_sites)
             ie = ib
@@ -2003,13 +2106,34 @@ contains
                t_first(i) = t
                t = t + n_trip(i)
             end do
-            !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first) private(i, t)
+            nt = t_first(ie) + n_trip(ie)
+            if (batch_pol) then
+               !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first) private(i, t)
+               do i = ib, ie
+                  t = t_first(i)
+                  call site_triplets(i, t, 1)
+               end do
+               !$omp end parallel do
+               !$omp parallel do default(none) schedule(static) &
+               !$omp shared(nt, n_sparse, Qs, pref, is2, tq1, tq2, tq3, ts0, tg1, tg2, tg3) private(tb, te)
+               do tb = 1, nt, chunk_3b
+                  te = min(tb + chunk_3b - 1, nt)
+                  call pol_sums_3b(n_sparse, te - tb + 1, tq1(tb:te), tq2(tb:te), tq3(tb:te), Qs, pref, is2, &
+                                   ts0(tb:te), tg1(tb:te), tg2(tb:te), tg3(tb:te))
+               end do
+               !$omp end parallel do
+            end if
+            !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first, batch_pol) private(i, t)
             do i = ib, ie
                t = t_first(i)
-               call site_triplets(i, t)
+               if (batch_pol) then
+                  call site_triplets(i, t, 2)
+               else
+                  call site_triplets(i, t, 0)
+               end if
             end do
             !$omp end parallel do
-            do t = 1, t_first(ie) + n_trip(ie)
+            do t = 1, nt
                forces(1:3, tatom(1, t)) = forces(1:3, tatom(1, t)) + tforce(1:3, 1, t)
                forces(1:3, tatom(2, t)) = forces(1:3, tatom(2, t)) + tforce(1:3, 2, t)
                forces(1:3, tatom(3, t)) = forces(1:3, tatom(3, t)) + tforce(1:3, 3, t)
@@ -2024,9 +2148,12 @@ contains
             ib = ie + 1
          end do
          deallocate (n_trip, t_first, tforce, tvir, tatom)
+         if (batch_pol) then
+            deallocate (tq1, tq2, tq3, ts0, tg1, tg2, tg3)
+         end if
       end if
 
-      deallocate (pref, k_first)
+      deallocate (pref, k_first, near_k, near_n)
 
       if (do_timing) then
          call cpu_time(time2)
@@ -2040,13 +2167,30 @@ contains
 
    contains
 
+!     Site i's neighbours of species sp1 or sp2 inside rcut, in list order: the
+!     only ones a triplet can have.
+      subroutine near_neighbors(i)
+         integer, intent(in) :: i
+         integer :: k
+         integer :: nn
+
+         nn = 0
+         if (species(i) == sp0) then
+            do k = k_first(i) + 2, k_first(i) + n_neigh(i)
+               if (rjs(k) < rcut .and. (neighbor_species(k) == sp1 .or. neighbor_species(k) == sp2)) then
+                  nn = nn + 1
+                  near_k(k_first(i) + nn) = k
+               end if
+            end do
+         end if
+         near_n(i) = nn
+      end subroutine near_neighbors
+
 !     The triplets site_triplets gives forces to, counted the same way.
       integer function count_triplets(i)
          integer, intent(in) :: i
-         real(dp) :: r12
-         real(dp) :: r13
-         integer :: j
-         integer :: j2
+         integer :: a
+         integer :: b
          integer :: k
          integer :: k2
 
@@ -2057,24 +2201,12 @@ contains
          if (kernel_type /= "exp" .and. kernel_type /= "pol") then
             return
          end if
-         k = k_first(i) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
-            r12 = rjs(k)
-            if ((neighbor_species(k) /= sp1 .and. neighbor_species(k) /= sp2) .or. r12 > rcut) then
-               cycle
-            end if
-            k2 = k
-            do j2 = j + 1, n_neigh(i)
-               k2 = k2 + 1
-               r13 = rjs(k2)
-               if (((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
-                    (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) .and. r13 < rcut) then
-                  continue
-               else
-                  cycle
-               end if
-               if (r12 < rcut .and. r13 < rcut) then
+         do a = 1, near_n(i)
+            k = near_k(k_first(i) + a)
+            do b = a + 1, near_n(i)
+               k2 = near_k(k_first(i) + b)
+               if ((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
+                   (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) then
                   count_triplets = count_triplets + 1
                end if
             end do
@@ -2083,9 +2215,12 @@ contains
 
 !     Site i's triplets: its energy, and with forces each triplet's terms in
 !     slots t+1, t+2, ... The scratch arrays are local, so threads share none.
-      subroutine site_triplets(i, t)
+!     phase 0 sums over the sparse points here, 1 stores descriptors only, 2
+!     reads pol_sums_3b's sums.
+      subroutine site_triplets(i, t, phase)
          integer, intent(in) :: i
          integer, intent(inout) :: t
+         integer, intent(in) :: phase
          real(dp) :: fcut
          real(dp) :: r12
          real(dp) :: r13
@@ -2105,53 +2240,67 @@ contains
          real(dp) :: xyz12_red(1:3)
          real(dp) :: xyz13_red(1:3)
          real(dp) :: xyz23_red(1:3)
-         real(dp) :: r(1:n_sparse)
-         real(dp) :: drdq(1:n_sparse, 1:3)
-         real(dp) :: kernel(1:n_sparse)
-         real(dp) :: drdx1(1:n_sparse, 1:3)
-         real(dp) :: drdx2(1:n_sparse, 1:3)
-         real(dp) :: drdx3(1:n_sparse, 1:3)
-         real(dp) :: kernel_der(1:n_sparse)
-         integer :: j
-         integer :: j2
+         real(dp) :: d1
+         real(dp) :: d2
+         real(dp) :: d3
+         real(dp) :: x1
+         real(dp) :: x2
+         real(dp) :: x3
+         real(dp) :: o3
+         real(dp) :: rr
+         real(dp) :: omr
+         real(dp) :: kd
+         real(dp) :: w
+         real(dp) :: s0
+         real(dp) :: g1
+         real(dp) :: g2
+         real(dp) :: g3
+         real(dp) :: c
+         integer :: a
+         integer :: b
          integer :: k
          integer :: k2
          integer :: i3
          integer :: j3
          integer :: k3
          integer :: l
+         integer :: s
 
          if (species(i) /= sp0) then
             return
          end if
          k = k_first(i) + 1
          i3 = mod(neighbors_list(k) - 1, n_sites0) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
+         do a = 1, near_n(i)
+            k = near_k(k_first(i) + a)
             r12 = rjs(k)
-            if ((neighbor_species(k) /= sp1 .and. neighbor_species(k) /= sp2) .or. r12 > rcut) then
-               cycle
-            end if
             j3 = mod(neighbors_list(k) - 1, n_sites0) + 1
             xyz12 = xyz(1:3, k)
             xyz12_red = xyz12/r12
-            k2 = k
-            do j2 = j + 1, n_neigh(i)
-               k2 = k2 + 1
+            do b = a + 1, near_n(i)
+               k2 = near_k(k_first(i) + b)
                r13 = rjs(k2)
-               if (((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
-                    (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) .and. r13 < rcut) then
+               if ((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
+                   (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) then
                   continue
                else
                   cycle
                end if
-               k3 = mod(neighbors_list(k2) - 1, n_sites0) + 1
                xyz13 = xyz(1:3, k2)
-               xyz13_red = xyz13/r13
                xyz23 = xyz13 - xyz12
                r23 = dsqrt(sum(xyz23**2))
-               xyz23_red = xyz23/r23
                if (r12 < rcut .and. r13 < rcut) then
+!           The same slots, in the same order, as store_triplet fills in phase 2.
+                  if (phase == 1) then
+                     t = t + 1
+                     tq1(t) = r12 + r13
+                     tq2(t) = (r12 - r13)**2
+                     tq3(t) = r23
+                     cycle
+                  end if
+                  k3 = mod(neighbors_list(k2) - 1, n_sites0) + 1
+                  xyz13_red = xyz13/r13
+                  xyz23_red = xyz23/r23
                   if (r12 < rcut - buffer) then
                      fcut12 = 1.d0
                      dfcut12(1:3) = 0.d0
@@ -2170,72 +2319,62 @@ contains
                   dfcut(1:3) = fcut12*dfcut13(1:3) + fcut13*dfcut12(1:3)
 !           This builds the actual descriptor
                   q = [r12 + r13, (r12 - r13)**2, r23]
-!           This gets the Euclidean distance between q and all the qs
-                  r(1:n_sparse) = (q(1) - Qs(1:n_sparse, 1))**2/sigma(1)**2
-                  r(1:n_sparse) = r(1:n_sparse) + (q(2) - Qs(1:n_sparse, 2))**2/sigma(2)**2
-                  r(1:n_sparse) = r(1:n_sparse) + (q(3) - Qs(1:n_sparse, 3))**2/sigma(3)**2
-                  r(1:n_sparse) = dsqrt(r(1:n_sparse))
-!           This gets the derivatives of the distances wrt the descriptors (the 1/r factor is not included)
-                  if (do_forces) then
-                     drdq(1:n_sparse, 1) = (q(1) - Qs(1:n_sparse, 1))/sigma(1)**2
-                     drdq(1:n_sparse, 2) = (q(2) - Qs(1:n_sparse, 2))/sigma(2)**2
-                     drdq(1:n_sparse, 3) = (q(3) - Qs(1:n_sparse, 3))/sigma(3)**2
-                  end if
-!           Evaluate the kernels
-                  if (kernel_type == "exp") then
-!             This kernel already contains the prefactor
-                     kernel(1:n_sparse) = pref(1:n_sparse)*dexp(-0.5d0*r(1:n_sparse)**2)
-                     energies(i) = energies(i) + fcut*sum(kernel(1:n_sparse))
-                     if (do_forces) then
-                        force1 = 0.d0
-                        force2 = 0.d0
-                        force3 = 0.d0
-                        do l = 1, 3
-!                 For atom 1
-                           drdx1(1:n_sparse, l) = drdq(1:n_sparse, 1)*(xyz12_red(l) + xyz13_red(l)) &
-                                                  + drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*(xyz12_red(l) - xyz13_red(l))
-!                 For atom 2
-                           drdx2(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz12_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*xyz12_red(l) &
-                                                  + drdq(1:n_sparse, 3)*xyz23_red(l)
-!                 For atom 3
-                           drdx3(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r13 - r12)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 3)*xyz23_red(l)
-                           force1(l) = -sum(kernel(1:n_sparse)*(dfcut(l) + fcut*drdx1(1:n_sparse, l)))
-                           force2(l) = -sum(kernel(1:n_sparse)*(-fcut13*dfcut12(l) + fcut*drdx2(1:n_sparse, l)))
-                           force3(l) = -sum(kernel(1:n_sparse)*(-fcut12*dfcut13(l) + fcut*drdx3(1:n_sparse, l)))
+!           The forces are linear in the kernel sum s0 and the sums g_a of the
+!           kernel derivative times dr/dq_a; pol is cov_pp for d = 3, q = 1.
+                  if (kernel_type == "exp" .or. kernel_type == "pol") then
+                     s0 = 0.d0
+                     g1 = 0.d0
+                     g2 = 0.d0
+                     g3 = 0.d0
+                     if (phase == 2) then
+                        s0 = ts0(t + 1)
+                        g1 = tg1(t + 1)
+                        g2 = tg2(t + 1)
+                        g3 = tg3(t + 1)
+                     else if (kernel_type == "pol") then
+!             (-4(1-r)^3(4r+1) + 4(1-r)^4)/r = -20(1-r)^3, and d_a = 0 at r = 0.
+                        do s = 1, n_sparse
+                           x1 = q(1) - Qs(s, 1)
+                           x2 = q(2) - Qs(s, 2)
+                           x3 = q(3) - Qs(s, 3)
+                           d1 = x1*is2(1)
+                           d2 = x2*is2(2)
+                           d3 = x3*is2(3)
+                           rr = dsqrt(x1*d1 + x2*d2 + x3*d3)
+                           if (rr >= 1.d0) cycle
+                           omr = 1.d0 - rr
+                           o3 = omr*omr*omr
+                           s0 = s0 + pref(s)*(o3*omr*(4.d0*rr + 1.d0))
+                           kd = -20.d0*pref(s)*o3
+                           g1 = g1 + kd*d1
+                           g2 = g2 + kd*d2
+                           g3 = g3 + kd*d3
                         end do
-                        call store_triplet(t, i3, j3, k3, force1, force2, force3, xyz12, xyz13)
+                     else
+!             The exp kernel's derivative is -kernel
+                        do s = 1, n_sparse
+                           d1 = (q(1) - Qs(s, 1))/s2(1)
+                           d2 = (q(2) - Qs(s, 2))/s2(2)
+                           d3 = (q(3) - Qs(s, 3))/s2(3)
+                           rr = dsqrt((q(1) - Qs(s, 1))**2/s2(1) + (q(2) - Qs(s, 2))**2/s2(2) &
+                                      + (q(3) - Qs(s, 3))**2/s2(3))
+                           w = pref(s)*dexp(-0.5d0*rr**2)
+                           s0 = s0 + w
+                           g1 = g1 - w*d1
+                           g2 = g2 - w*d2
+                           g3 = g3 - w*d3
+                        end do
                      end if
-                  else if (kernel_type == "pol") then
-!             This kernel already contains the prefactor
-                     kernel(1:n_sparse) = pref(1:n_sparse)*cov_pp(r(1:n_sparse), 3, 1)
-                     energies(i) = energies(i) + fcut*sum(kernel(1:n_sparse))
+                     energies(i) = energies(i) + fcut*s0
                      if (do_forces) then
-                        force1 = 0.d0
-                        force2 = 0.d0
-                        force3 = 0.d0
-!               This derivative contains the 1/r term
-                        kernel_der(1:n_sparse) = pref(1:n_sparse)*cov_pp_der(r(1:n_sparse), 3, 1)
+                        c = 2.d0*(r12 - r13)
                         do l = 1, 3
-!                 For atom 1
-                           drdx1(1:n_sparse, l) = drdq(1:n_sparse, 1)*(xyz12_red(l) + xyz13_red(l)) &
-                                                  + drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*(xyz12_red(l) - xyz13_red(l))
-!                 For atom 2
-                           drdx2(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz12_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*xyz12_red(l) &
-                                                  + drdq(1:n_sparse, 3)*xyz23_red(l)
-!                 For atom 3
-                           drdx3(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r13 - r12)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 3)*xyz23_red(l)
-                           force1(l) = -sum(kernel(1:n_sparse)*dfcut(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx1(1:n_sparse, l))
-                           force2(l) = -sum(-kernel(1:n_sparse)*fcut13*dfcut12(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx2(1:n_sparse, l))
-                           force3(l) = -sum(-kernel(1:n_sparse)*fcut12*dfcut13(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx3(1:n_sparse, l))
+                           force1(l) = -(s0*dfcut(l) - fcut*(g1*(xyz12_red(l) + xyz13_red(l)) &
+                                                             + g2*c*(xyz12_red(l) - xyz13_red(l))))
+                           force2(l) = -(-s0*fcut13*dfcut12(l) - fcut*(-g1*xyz12_red(l) - g2*c*xyz12_red(l) &
+                                                                       + g3*xyz23_red(l)))
+                           force3(l) = -(-s0*fcut12*dfcut13(l) - fcut*(-g1*xyz13_red(l) + g2*c*xyz13_red(l) &
+                                                                       - g3*xyz23_red(l)))
                         end do
                         call store_triplet(t, i3, j3, k3, force1, force2, force3, xyz12, xyz13)
                      end if
