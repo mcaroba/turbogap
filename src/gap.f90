@@ -588,6 +588,35 @@ contains
    real(dp), allocatable, target :: Qss_buf(:)
    private :: kernels_buf, kernels_der_buf, Qss_buf
 
+!  The sparse set's zero pattern, from build_zero_plan: sparse points zero in
+!  the same components form a group whose dgemm skips them. Kernel columns are in
+!  plan order: column c holds sparse point perm(c), col is the inverse.
+   type zero_group
+      integer :: c0 = 0
+      integer :: c1 = 0
+      integer :: nc = 0
+      logical :: leading = .false.
+      integer, allocatable :: comp(:)
+      real(dp), allocatable :: Qg(:, :)
+   end type zero_group
+   type zero_plan
+      real(dp), pointer :: Qs_src(:, :) => null()
+      integer :: n_soap = 0
+      integer :: n_sparse = 0
+      integer :: n0 = 0
+      integer :: n_groups = 0
+      integer, allocatable :: perm(:)
+      integer, allocatable :: col(:)
+      real(dp), allocatable :: Qp(:, :)
+      type(zero_group), allocatable :: g(:)
+   end type zero_plan
+!  One plan per descriptor, found by the address of its Qs; past max_zero_plans none.
+   integer, parameter :: max_zero_plans = 16
+   type(zero_plan), target :: zero_plans(1:max_zero_plans)
+   integer :: n_zero_plans = 0
+   type(zero_plan), pointer :: zplan => null()
+   private :: zero_group, zero_plan, max_zero_plans, zero_plans, n_zero_plans, zplan
+
 contains
 
    subroutine grow_buffer(buf, n)
@@ -609,16 +638,141 @@ contains
       use types, only: soap_turbo
       implicit none
       type(soap_turbo), intent(in), target :: hypers
+      integer :: k
 
       alphas => hypers%alphas
       Qs => hypers%Qs
+      zplan => null()
+      do k = 1, n_zero_plans
+         if (associated(zero_plans(k)%Qs_src, Qs)) then
+            if (zero_plans(k)%n_soap == size(Qs, 1) .and. zero_plans(k)%n_sparse == size(Qs, 2)) then
+               zplan => zero_plans(k)
+               exit
+            end if
+         end if
+      end do
+      if (.not. associated(zplan) .and. n_zero_plans < max_zero_plans) then
+         n_zero_plans = n_zero_plans + 1
+         zplan => zero_plans(n_zero_plans)
+         call build_zero_plan(Qs, zplan)
+      end if
    end subroutine soap_backend_begin
 
    subroutine soap_backend_end()
       implicit none
       nullify (alphas)
       nullify (Qs)
+      nullify (zplan)
    end subroutine soap_backend_end
+
+   subroutine build_zero_plan(Qs_src, p)
+!     Group the sparse points by their exactly zero components, which add
+!     nothing to a kernel or to Qss. A group needs min_points points and a
+!     quarter of its components zero; only the first max_patterns patterns count.
+      implicit none
+      real(dp), pointer, intent(in) :: Qs_src(:, :)
+      type(zero_plan), intent(inout) :: p
+      integer, parameter :: max_patterns = 32
+      integer, parameter :: min_points = 64
+      logical, allocatable :: zmask(:, :)
+      integer, allocatable :: pat(:)
+      integer :: npat(0:max_patterns)
+      integer :: gid(0:max_patterns)
+      integer :: rep(1:max_patterns)
+      integer :: n_soap
+      integer :: n_sparse
+      integer :: nrep
+      integer :: nz
+      integer :: l
+      integer :: r
+      integer :: k
+      integer :: c
+      integer :: g
+      integer :: ng
+      integer :: nc
+
+      n_soap = size(Qs_src, 1)
+      n_sparse = size(Qs_src, 2)
+      p%Qs_src => Qs_src
+      p%n_soap = n_soap
+      p%n_sparse = n_sparse
+      p%n_groups = 0
+      p%n0 = n_sparse
+
+      allocate (zmask(1:n_soap, 1:max_patterns), pat(1:n_sparse))
+      pat = 0
+      nrep = 0
+      do l = 1, n_sparse
+         nz = count(Qs_src(:, l) == 0.d0)
+         if (4*nz < n_soap .or. nz == n_soap) cycle
+         do r = 1, nrep
+            if (all((Qs_src(:, l) == 0.d0) .eqv. zmask(:, r))) exit
+         end do
+         if (r > nrep) then
+            if (nrep == max_patterns) cycle
+            nrep = nrep + 1
+            zmask(:, nrep) = Qs_src(:, l) == 0.d0
+         end if
+         pat(l) = r
+      end do
+
+      npat = 0
+      do l = 1, n_sparse
+         npat(pat(l)) = npat(pat(l)) + 1
+      end do
+      gid = 0
+      ng = 0
+      do r = 1, nrep
+         if (npat(r) >= min_points) then
+            ng = ng + 1
+            gid(r) = ng
+            rep(ng) = r
+         end if
+      end do
+      if (ng == 0) return
+
+      p%n_groups = ng
+      allocate (p%perm(1:n_sparse), p%col(1:n_sparse), p%g(1:ng))
+      c = 0
+      do l = 1, n_sparse
+         if (gid(pat(l)) == 0) then
+            c = c + 1
+            p%perm(c) = l
+         end if
+      end do
+      p%n0 = c
+      do g = 1, ng
+         p%g(g)%c0 = c + 1
+         do l = 1, n_sparse
+            if (gid(pat(l)) == g) then
+               c = c + 1
+               p%perm(c) = l
+            end if
+         end do
+         p%g(g)%c1 = c
+      end do
+      do c = 1, n_sparse
+         p%col(p%perm(c)) = c
+      end do
+
+      allocate (p%Qp(1:n_soap, 1:p%n0))
+      do c = 1, p%n0
+         p%Qp(:, c) = Qs_src(:, p%perm(c))
+      end do
+      do g = 1, ng
+         associate (gr => p%g(g))
+            nc = count(.not. zmask(:, rep(g)))
+            gr%nc = nc
+            allocate (gr%comp(1:nc), gr%Qg(1:nc, gr%c0:gr%c1))
+            gr%comp = pack([(k, k=1, n_soap)],.not. zmask(:, rep(g)))
+            gr%leading = all(gr%comp == [(k, k=1, nc)])
+            do c = gr%c0, gr%c1
+               gr%Qg(:, c) = Qs_src(gr%comp, p%perm(c))
+            end do
+         end associate
+      end do
+      deallocate (zmask, pat)
+   end subroutine build_zero_plan
 
    subroutine int_pow_array(x, n, y)
 !     x**n by libgcc's __powidf2 square-and-multiply, as gfortran forms it for
@@ -660,10 +814,11 @@ contains
    end subroutine int_pow_array
 
    subroutine kernel_powers_rows(n_sites, n_sparse, n_der, i0, i1, zeta_int, kernels, alphas, &
-                                 do_der, scale_der, energies, kernels_der)
+                                 do_der, scale_der, energies, kernels_der, col, der_in_col)
 !     soap_kernel_powers for rows i0..i1 and zeta_int <= 6, with int_pow_array's
 !     products written out (x**5 = x*((x*x)*(x*x))): the same bits, one loop over
 !     the rows per sparse point. s = 1 without scale_der; multiplying by it is exact.
+!     col: sparse point l's kernels are in column col(l), its kernels_der too if der_in_col.
       implicit none
       integer, intent(in) :: n_sites
       integer, intent(in) :: n_sparse
@@ -677,6 +832,8 @@ contains
       logical, intent(in) :: scale_der
       real(dp), intent(inout) :: energies(1:n_sites)
       real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+      integer, intent(in), optional :: col(1:n_sparse)
+      logical, intent(in), optional :: der_in_col
       real(dp) :: a
       real(dp) :: s
       real(dp) :: x
@@ -684,60 +841,69 @@ contains
       real(dp) :: x4
       integer :: i
       integer :: l
+      integer :: kc
+      integer :: dc
+      logical :: dcol
 
+      dcol = .false.
+      if (present(der_in_col)) dcol = der_in_col
       energies(i0:i1) = 0.d0
       do l = 1, n_sparse
+         kc = l
+         if (present(col)) kc = col(l)
+         dc = l
+         if (dcol) dc = kc
          a = alphas(l)
          s = 1.d0
          if (scale_der) s = a
          select case (zeta_int)
          case (1)
             do i = i0, i1
-               energies(i) = energies(i) + kernels(i, l)*a
+               energies(i) = energies(i) + kernels(i, kc)*a
             end do
             if (do_der) then
                do i = i0, i1
-                  kernels_der(i, l) = s
+                  kernels_der(i, dc) = s
                end do
             end if
          case (2)
             if (do_der) then
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   energies(i) = energies(i) + (x*x)*a
-                  kernels_der(i, l) = x*s
+                  kernels_der(i, dc) = x*s
                end do
             else
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   energies(i) = energies(i) + (x*x)*a
                end do
             end if
          case (3)
             if (do_der) then
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   energies(i) = energies(i) + (x*x2)*a
-                  kernels_der(i, l) = x2*s
+                  kernels_der(i, dc) = x2*s
                end do
             else
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   energies(i) = energies(i) + (x*(x*x))*a
                end do
             end if
          case (4)
             if (do_der) then
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   energies(i) = energies(i) + (x2*x2)*a
-                  kernels_der(i, l) = (x*x2)*s
+                  kernels_der(i, dc) = (x*x2)*s
                end do
             else
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   energies(i) = energies(i) + (x2*x2)*a
                end do
@@ -745,15 +911,15 @@ contains
          case (5)
             if (do_der) then
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   x4 = x2*x2
                   energies(i) = energies(i) + (x*x4)*a
-                  kernels_der(i, l) = x4*s
+                  kernels_der(i, dc) = x4*s
                end do
             else
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   energies(i) = energies(i) + (x*(x2*x2))*a
                end do
@@ -761,15 +927,15 @@ contains
          case (6)
             if (do_der) then
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   x4 = x2*x2
                   energies(i) = energies(i) + (x2*x4)*a
-                  kernels_der(i, l) = (x*x4)*s
+                  kernels_der(i, dc) = (x*x4)*s
                end do
             else
                do i = i0, i1
-                  x = kernels(i, l)
+                  x = kernels(i, kc)
                   x2 = x*x
                   energies(i) = energies(i) + (x2*(x2*x2))*a
                end do
@@ -779,10 +945,11 @@ contains
    end subroutine kernel_powers_rows
 
    subroutine soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, do_der, &
-                                 scale_der, energies, n_der, kernels_der)
+                                 scale_der, energies, n_der, kernels_der, col, der_in_col)
 !     energies(i) = sum_l kernels(i, l)**zeta_int*alphas(l) and, with do_der,
 !     kernels_der = kernels**(zeta_int - 1) [*alphas with scale_der] in one pass:
 !     the bits of int_pow_array and matmul. Threads split sites only.
+!     col and der_in_col as in kernel_powers_rows: zeta_int <= 6 only.
       implicit none
       integer, intent(in) :: n_sites
       integer, intent(in) :: n_sparse
@@ -794,6 +961,8 @@ contains
       logical, intent(in) :: scale_der
       real(dp), intent(out) :: energies(1:n_sites)
       real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+      integer, intent(in), optional :: col(1:n_sparse)
+      logical, intent(in), optional :: der_in_col
 !     Rows per block: of the general powers, and of kernel_powers_rows.
       integer, parameter :: nb = 128
       integer, parameter :: nbw = 1024
@@ -812,12 +981,12 @@ contains
       if (zeta_int <= 6) then
          !$omp parallel do default(none) schedule(static) &
          !$omp shared(n_sites, n_sparse, n_der, zeta_int, kernels, alphas, do_der, scale_der, &
-         !$omp energies, kernels_der) &
+         !$omp energies, kernels_der, col, der_in_col) &
          !$omp private(i0)
          do i0 = 1, n_sites, nbw
             call kernel_powers_rows(n_sites, n_sparse, n_der, i0, min(i0 + nbw - 1, n_sites), &
                                     zeta_int, kernels, alphas, do_der, scale_der, energies, &
-                                    kernels_der)
+                                    kernels_der, col, der_in_col)
          end do
          !$omp end parallel do
          return
@@ -942,6 +1111,12 @@ contains
       integer :: k2
       logical :: is_zeta_int = .false.
       logical :: fused
+      logical :: split
+      logical :: der_split
+      integer :: g
+      integer :: ng
+      real(dp), allocatable :: Sg(:, :)
+      real(dp), allocatable :: Qtmp(:, :)
       real(dp) :: no_der(1:1)
 !    integer, allocatable :: neighbors_beg(:), neighbors_end(:)
 
@@ -966,21 +1141,58 @@ contains
       n_sites = size(soap, 2)
       n_sites0 = size(forces, 2)
 
-!   No clearing before a dgemm with beta = 0: it writes every element.
-      call grow_buffer(kernels_buf, n_sites*n_sparse)
-      kernels(1:n_sites, 1:n_sparse) => kernels_buf(1:n_sites*n_sparse)
-      if (n_sites > 0) then
-         call dgemm("t", "n", n_sites, n_sparse, n_soap, 1.d0, soap, n_soap, Qs, n_soap, 0.d0, &
-                    kernels, n_sites)
-      end if
 !   Positive integer zeta: energies and kernels_der (scaled by alphas when the
 !   force dgemm wants it) in one pass, without kernels_copy.
       fused = is_zeta_int .and. zeta_int >= 1
+!   With a zero plan the kernels are in plan order, each group from its nonzero
+!   components only (build_zero_plan).
+      split = .false.
+      if (fused .and. zeta_int <= 6 .and. associated(zplan)) then
+         split = zplan%n_groups > 0 .and. associated(zplan%Qs_src, Qs)
+      end if
+      der_split = split .and. do_forces .and. n_sites < n_soap
+
+!   No clearing before a dgemm with beta = 0: it writes every element.
+      call grow_buffer(kernels_buf, n_sites*n_sparse)
+      kernels(1:n_sites, 1:n_sparse) => kernels_buf(1:n_sites*n_sparse)
+      if (n_sites > 0 .and. split) then
+         if (zplan%n0 > 0) then
+            call dgemm("t", "n", n_sites, zplan%n0, n_soap, 1.d0, soap, n_soap, zplan%Qp, n_soap, &
+                       0.d0, kernels, n_sites)
+         end if
+         do g = 1, zplan%n_groups
+            associate (gr => zplan%g(g))
+               ng = gr%c1 - gr%c0 + 1
+               if (gr%leading) then
+                  call dgemm("t", "n", n_sites, ng, gr%nc, 1.d0, soap, n_soap, gr%Qg, gr%nc, 0.d0, &
+                             kernels(:, gr%c0:gr%c1), n_sites)
+               else
+                  allocate (Sg(1:gr%nc, 1:n_sites))
+                  Sg = soap(gr%comp, 1:n_sites)
+                  call dgemm("t", "n", n_sites, ng, gr%nc, 1.d0, Sg, gr%nc, gr%Qg, gr%nc, 0.d0, &
+                             kernels(:, gr%c0:gr%c1), n_sites)
+                  deallocate (Sg)
+               end if
+            end associate
+         end do
+      else if (n_sites > 0) then
+         call dgemm("t", "n", n_sites, n_sparse, n_soap, 1.d0, soap, n_soap, Qs, n_soap, 0.d0, &
+                    kernels, n_sites)
+      end if
       if (do_forces) then
          call grow_buffer(kernels_der_buf, n_sites*n_sparse)
          kernels_der(1:n_sites, 1:n_sparse) => kernels_der_buf(1:n_sites*n_sparse)
       end if
-      if (fused) then
+      if (split) then
+         if (do_forces) then
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .true., &
+                                    n_sites < n_soap, energies, n_sites, kernels_der, &
+                                    zplan%col, der_split)
+         else
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .false., &
+                                    .false., energies, 0, no_der, zplan%col, .false.)
+         end if
+      else if (fused) then
          if (do_forces) then
             call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .true., &
                                     n_sites < n_soap, energies, n_sites, kernels_der)
@@ -1041,7 +1253,35 @@ contains
                end do
                !$omp end parallel do
             end if
-            if (n_sites > 0) then
+            if (n_sites > 0 .and. der_split) then
+!              kernels_der is in plan order: the full points against Qp, then
+!              each group against its nonzero components, added into Qss.
+               if (zplan%n0 > 0) then
+                  call dgemm("n", "t", n_sites, n_soap, zplan%n0, -zeta*delta**2, kernels_der, &
+                             n_sites, zplan%Qp, n_soap, 0.d0, Qss, n_sites)
+               else
+                  Qss = 0.d0
+               end if
+               do g = 1, zplan%n_groups
+                  associate (gr => zplan%g(g))
+                     ng = gr%c1 - gr%c0 + 1
+                     if (gr%leading) then
+                        call dgemm("n", "t", n_sites, gr%nc, ng, -zeta*delta**2, &
+                                   kernels_der(:, gr%c0:gr%c1), n_sites, gr%Qg, gr%nc, 1.d0, &
+                                   Qss, n_sites)
+                     else
+                        allocate (Qtmp(1:n_sites, 1:gr%nc))
+                        call dgemm("n", "t", n_sites, gr%nc, ng, -zeta*delta**2, &
+                                   kernels_der(:, gr%c0:gr%c1), n_sites, gr%Qg, gr%nc, 0.d0, &
+                                   Qtmp, n_sites)
+                        do k = 1, gr%nc
+                           Qss(:, gr%comp(k)) = Qss(:, gr%comp(k)) + Qtmp(:, k)
+                        end do
+                        deallocate (Qtmp)
+                     end if
+                  end associate
+               end do
+            else if (n_sites > 0) then
                call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
                           Qs, n_soap, 0.d0, Qss, n_sites)
             end if
