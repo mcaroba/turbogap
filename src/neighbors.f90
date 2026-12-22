@@ -428,6 +428,9 @@ contains
       logical :: is_box_square
 !     Orthorhombic minimum image inline, with these cell lengths.
       logical :: inline_box
+      real(dp) :: gap(1:3, 1:2)
+      real(dp) :: rcut_skip_sq
+      real(dp) :: pos_i(1:3)
       logical :: keep_angles
       logical :: skip_geometry
       logical :: species_only
@@ -596,15 +599,17 @@ contains
 !        once, and not again for this system.
          vol = a_box(1)*b_box(2)*c_box(3)
          cap = max(cap_hint, neighbor_capacity(n_sites, vol, rcut_max))
+         rcut_skip_sq = (rcut_max + 1.d-10)**2
          do
             allocate (scratch(1:cap, i_lo:i_hi))
             !$omp parallel do default(shared) schedule(dynamic, 32) &
-            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far, p_cell)
+            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far, p_cell, gap, pos_i)
             do i = 1, n_sites
                if (.not. do_list(i)) cycle
 !              We always count atom i as its own neighbor. This is useful when building the derivatives
                nn = 1
                scratch(1, i) = i
+               pos_i = positions(1:3, i)
 !              Cell coordinates for this atom
                call get_distance([a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0], positions(1:3, i), &
                                  a_box(1:3), b_box(1:3), c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
@@ -612,6 +617,11 @@ contains
                i2 = 1 + int(dist(1)/(a_box(1) + tol)*mx)
                j2 = 1 + int(dist(2)/(b_box(2) + tol)*my)
                k2 = 1 + int(dist(3)/(c_box(3) + tol)*mz)
+!              The site's distance from each face of its cell (gap(:, 1) below,
+!              gap(:, 2) above); zero on an axis of fewer than three cells.
+               call cell_gaps(dist(1), i2, (a_box(1) + tol)/mx, mx, gap(1, 1:2))
+               call cell_gaps(dist(2), j2, (b_box(2) + tol)/my, my, gap(2, 1:2))
+               call cell_gaps(dist(3), k2, (c_box(3) + tol)/mz, mz, gap(3, 1:2))
 !              Look for other atoms in this and neighboring cells
                do k3 = k2 - 1, k2 + 1
                   if (mz == 1 .and. k3 /= 1) cycle
@@ -625,39 +635,22 @@ contains
                         if (mx == 1 .and. i3 /= 1) cycle
                         if (mx == 2 .and. i2 == 1 .and. i3 == 0) cycle
                         if (mx == 2 .and. i2 == 2 .and. i3 == 3) cycle
+!                       A cell wholly beyond rcut_max is not read. With three
+!                       or more cells on an axis it is that cell's only image
+!                       in range; 1.d-10 A of slack covers the rounding.
+                        if (cell_offset_sq(gap(1, 1:2), i3 - i2) + cell_offset_sq(gap(2, 1:2), j3 - j2) + &
+                            cell_offset_sq(gap(3, 1:2), k3 - k2) >= rcut_skip_sq) cycle
                         j = 1 + modulo(i3 - 1, mx) + modulo(j3 - 1, my)*mx + modulo(k3 - 1, mz)*mx*my
+                        if (inline_box) then
+                           call scan_cell(pos_i, box_l, rcut_max, cell_pos, cell_atoms, cell_start(j), &
+                                          cell_start(j + 1) - 1, i, cap, nn, scratch(:, i))
+                           cycle
+                        end if
                         do p_cell = cell_start(j + 1) - 1, cell_start(j), -1
                            k = cell_atoms(p_cell)
                            if (k /= i) then
-!                             The geometry loop's minimum image, a candidate dropped
-!                             once one axis has |t| >= rcut_max: sqrt(fl(t**2)) = |t|,
-!                             so the full d would fail too.
-                              if (inline_box) then
-                                 far = .false.
-                                 d = 0.d0
-                                 do m = 1, 3
-                                    t = cell_pos(m, p_cell) - positions(m, i)
-                                    if (dabs(t) < box_l(m)) then
-                                       if (t <= 0.d0) t = t + box_l(m)
-                                    else
-                                       t = modulo(t, box_l(m))
-                                    end if
-                                    if (t > box_l(m)/2.d0) t = t - box_l(m)
-                                    if (dabs(t) >= rcut_max) then
-                                       far = .true.
-                                       exit
-                                    end if
-                                    d = d + t**2
-                                 end do
-                                 if (far) then
-                                    d = rcut_max
-                                 else
-                                    d = dsqrt(d)
-                                 end if
-                              else
-                                 call get_distance(positions(1:3, i), positions(1:3, k), a_box(1:3), b_box(1:3), &
-                                                   c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
-                              end if
+                              call get_distance(positions(1:3, i), positions(1:3, k), a_box(1:3), b_box(1:3), &
+                                                c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
                               if (d < rcut_max) then
                                  nn = nn + 1
                                  if (nn <= cap) scratch(nn, i) = k
@@ -1558,6 +1551,91 @@ contains
 ! Cartesian positions. This subroutine does NOT carry out unit cell
 ! wrapping. Wrapped Cartesian coordinates should be provided if wrapped
 ! fractional coordinates are wanted.
+!     One cell's candidates for site i, highest index first, by the geometry
+!     loop's minimum image; one axis with |t| >= rcut_max drops a candidate, as
+!     sqrt(fl(t**2)) = |t|. Its own procedure so that the dummies are distinct
+!     and the box and site stay in registers.
+      subroutine scan_cell(pos_i, box_l, rcut_max, cell_pos, cell_atoms, p_beg, p_end, i, cap, nn, list)
+         real(dp), intent(in) :: pos_i(1:3)
+         real(dp), intent(in) :: box_l(1:3)
+         real(dp), intent(in) :: rcut_max
+         real(dp), intent(in) :: cell_pos(:, :)
+         integer, intent(in) :: cell_atoms(:)
+         integer, intent(in) :: p_beg
+         integer, intent(in) :: p_end
+         integer, intent(in) :: i
+         integer, intent(in) :: cap
+         integer, intent(inout) :: nn
+         integer, intent(inout) :: list(:)
+         real(dp) :: t
+         real(dp) :: d
+         logical :: far
+         integer :: p_cell
+         integer :: k
+         integer :: m
+
+         do p_cell = p_end, p_beg, -1
+            k = cell_atoms(p_cell)
+            if (k == i) cycle
+            far = .false.
+            d = 0.d0
+            do m = 1, 3
+               t = cell_pos(m, p_cell) - pos_i(m)
+               if (dabs(t) < box_l(m)) then
+                  if (t <= 0.d0) t = t + box_l(m)
+               else
+                  t = modulo(t, box_l(m))
+               end if
+               if (t > box_l(m)/2.d0) t = t - box_l(m)
+               if (dabs(t) >= rcut_max) then
+                  far = .true.
+                  exit
+               end if
+               d = d + t**2
+            end do
+            if (far) then
+               d = rcut_max
+            else
+               d = dsqrt(d)
+            end if
+            if (d < rcut_max) then
+               nn = nn + 1
+               if (nn <= cap) list(nn) = k
+            end if
+         end do
+      end subroutine scan_cell
+
+!     The site's distances from the lower and upper faces of its cell c, of width
+!     w, along one axis (the max for rounding in c), or zeros with m < 3 cells.
+      pure subroutine cell_gaps(x, c, w, m, g)
+         real(dp), intent(in) :: x
+         integer, intent(in) :: c
+         real(dp), intent(in) :: w
+         integer, intent(in) :: m
+         real(dp), intent(out) :: g(1:2)
+
+         if (m < 3) then
+            g = 0.d0
+         else
+            g(1) = max(0.d0, x - (c - 1)*w)
+            g(2) = max(0.d0, c*w - x)
+         end if
+      end subroutine cell_gaps
+
+!     The squared gap to the cell offset by o (-1, 0, +1) along one axis.
+      pure real(dp) function cell_offset_sq(g, o) result(s)
+         real(dp), intent(in) :: g(1:2)
+         integer, intent(in) :: o
+
+         if (o < 0) then
+            s = g(1)**2
+         else if (o > 0) then
+            s = g(2)**2
+         else
+            s = 0.d0
+         end if
+      end function cell_offset_sq
+
       subroutine get_fractional_coordinates(pos, a, b, c, frac)
 
          implicit none

@@ -102,14 +102,36 @@ TG_INLINE_FUNCTION bool near_pair(const double* pi, const double* pk, double lx,
   return __dsqrt_rn(d) < rcut;
 }
 
+// cell_gaps and cell_offset_sq of src/neighbors.f90.
+TG_INLINE_FUNCTION void cell_gaps(double x, int c, double w, int m, double* g) {
+  if (m < 3) {
+    g[0] = g[1] = 0.0;
+  } else {
+    g[0] = fmax(0.0, x - (c - 1) * w);
+    g[1] = fmax(0.0, c * w - x);
+  }
+}
+TG_INLINE_FUNCTION double offset_sq(const double* g, int o) {
+  return o < 0 ? g[0] * g[0] : (o > 0 ? g[1] * g[1] : 0.0);
+}
+
 // Visit site i's candidates in the host's order; f(k) for each neighbour.
 template <class F>
 TG_INLINE_FUNCTION void for_neighbours(int i, const double* pos, const int* cell_start, const int* cell_atoms, int mx, int my,
                                        int mz, double lx, double ly, double lz, double tol, double rcut, F f) {
   const double* pi = pos + 3 * (long long) i;
-  const int i2 = 1 + bin_of(centred(pi[0], lx), lx, tol, mx);
-  const int j2 = 1 + bin_of(centred(pi[1], ly), ly, tol, my);
-  const int k2 = 1 + bin_of(centred(pi[2], lz), lz, tol, mz);
+  const double cx = centred(pi[0], lx), cy = centred(pi[1], ly), cz = centred(pi[2], lz);
+  const int i2 = 1 + bin_of(cx, lx, tol, mx);
+  const int j2 = 1 + bin_of(cy, ly, tol, my);
+  const int k2 = 1 + bin_of(cz, lz, tol, mz);
+  // The cell skip of the host search (see it): a cell every point of which is
+  // at least rcut away holds no neighbour. It changes no entry, only which
+  // cells are read, so it need not round as the host does; the slack covers it.
+  double gx[2], gy[2], gz[2];
+  cell_gaps(cx, i2, (lx + tol) / mx, mx, gx);
+  cell_gaps(cy, j2, (ly + tol) / my, my, gy);
+  cell_gaps(cz, k2, (lz + tol) / mz, mz, gz);
+  const double skip_sq = (rcut + 1e-10) * (rcut + 1e-10);
   for (int k3 = k2 - 1; k3 <= k2 + 1; k3++) {
     if (mz == 1 && k3 != 1)
       continue;
@@ -130,6 +152,8 @@ TG_INLINE_FUNCTION void for_neighbours(int i, const double* pos, const int* cell
         if (mx == 2 && i2 == 1 && i3 == 0)
           continue;
         if (mx == 2 && i2 == 2 && i3 == 3)
+          continue;
+        if (offset_sq(gx, i3 - i2) + offset_sq(gy, j3 - j2) + offset_sq(gz, k3 - k2) >= skip_sq)
           continue;
         const int c = i_modulo(i3 - 1, mx) + i_modulo(j3 - 1, my) * mx + i_modulo(k3 - 1, mz) * mx * my;
         for (int p = cell_start[c + 1] - 1; p >= cell_start[c]; p--) {
