@@ -12,9 +12,75 @@
 // radial coefficients contiguously and its angular ones as two broadcasts,
 // where site-fastest put every lane of every load on its own cache line. Each
 // output is the same sum, in the same order, as before.
+#ifndef _KOKKOS
+// The same sums, one block per site, its pairs staged CNK_CHUNK at a time in
+// shared memory for every (n, k) output; each output adds its pairs in order.
+#define CNK_CHUNK 32
+#define CNK_THREADS 256
+__global__ void __launch_bounds__(CNK_THREADS)
+    cnk_tiled(hipDoubleComplex* cnk_d, const double* rad, const hipDoubleComplex* ang, const int* n_neigh_d, const int* k2_start_d,
+              int n_atom_pairs, int n_sites, int k_max, int n_max) {
+  extern __shared__ double cnk_smem[];
+  double* rad_s = cnk_smem;                                                     // [CNK_CHUNK][n_max]
+  hipDoubleComplex* ang_s = (hipDoubleComplex*) (cnk_smem + CNK_CHUNK * n_max); // [CNK_CHUNK][k_max]
+  const int i_site = blockIdx.x;
+  const int n_out = n_max * k_max;
+  const double pi = 4.0 * acos(-1.0);
+  const int k2_0 = k2_start_d[i_site];
+  const int nn = n_neigh_d[i_site];
+  // Up to 4 outputs per thread (n_max * k_max <= 4 * CNK_THREADS).
+  hipDoubleComplex acc[4];
+  for (int q = 0; q < 4; q++) {
+    acc[q].x = 0.0;
+    acc[q].y = 0.0;
+  }
+  for (int c0 = 0; c0 < nn; c0 += CNK_CHUNK) {
+    const int c = min(CNK_CHUNK, nn - c0);
+    __syncthreads();
+    for (int e = threadIdx.x; e < c * n_max; e += blockDim.x) {
+      const int p = e / n_max, n = e % n_max;
+      rad_s[p * n_max + n] = rad[n + n_max * (long long) (k2_0 + c0 + p)];
+    }
+    for (int e = threadIdx.x; e < c * k_max; e += blockDim.x) {
+      const int p = e % c, k = e / c;
+      ang_s[p * k_max + k] = ang[(long long) (k2_0 + c0 + p) + (long long) n_atom_pairs * k];
+    }
+    __syncthreads();
+    for (int q = 0; q < 4; q++) {
+      const int t = threadIdx.x + q * blockDim.x;
+      if (t >= n_out)
+        break;
+      const int n = t % n_max, k = t / n_max;
+      for (int p = 0; p < c; p++) {
+        double loc_rad_exp_coeff = rad_s[p * n_max + n];
+        hipDoubleComplex loc_ang_exp_coeff = ang_s[p * k_max + k];
+        acc[q].x += pi * loc_rad_exp_coeff * loc_ang_exp_coeff.x;
+        acc[q].y += pi * loc_rad_exp_coeff * loc_ang_exp_coeff.y;
+      }
+    }
+  }
+  for (int q = 0; q < 4; q++) {
+    const int t = threadIdx.x + q * blockDim.x;
+    if (t >= n_out)
+      break;
+    const int n = t % n_max, k = t / n_max;
+    cnk_d[i_site + n_sites * ((long long) k + (long long) n * k_max)] = acc[q];
+  }
+}
+#endif
+
 static void cuda_get_cnk_one_new_new(hipDoubleComplex* cnk_d, double* radial_exp_coeff_d, hipDoubleComplex* angular_exp_coeff_d,
                                      int* n_neigh_d, int* k2_start_d, int n_atom_pairs, int n_sites, int k_max, int n_max,
                                      int l_max, hipStream_t* stream) {
+#ifndef _KOKKOS
+  if (n_max * k_max <= 4 * CNK_THREADS && n_sites > 0) {
+    const size_t smem = sizeof(double) * CNK_CHUNK * n_max + sizeof(hipDoubleComplex) * CNK_CHUNK * k_max;
+    // Raw: a cooperating block; Kokkos builds take the flat kernel.
+    cnk_tiled<<<n_sites, CNK_THREADS, smem, stream[0]>>>(cnk_d, radial_exp_coeff_d, angular_exp_coeff_d, n_neigh_d, k2_start_d,
+                                                         n_atom_pairs, n_sites, k_max, n_max);
+    return;
+  }
+#endif
   tg_parallel_for_long(
       "turbogap_soap_cnk", (long long) n_sites * n_max * k_max, stream,
       TG_LAMBDA(const long long t) {
