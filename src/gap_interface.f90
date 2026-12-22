@@ -867,7 +867,9 @@ contains
          real(dp), allocatable :: mad_wv(:, :, :)
          real(dp), allocatable :: mad_hess(:, :, :, :)
          real(dp), allocatable :: mad_dmu(:, :, :)
-         logical :: do_mad_here, do_mad_xl_here
+         logical :: do_mad_here
+         logical :: do_mad_xl_here
+         logical :: need_angles
          real(dp), allocatable :: xyz(:, :)
          real(dp) :: rcut_max
          integer, allocatable :: in_to_out_site(:)
@@ -962,6 +964,15 @@ contains
             end if
          end do
 
+!   Whether the central-atom second derivatives are wanted, known before the
+!   pair loop because they read the angles.
+         do_mad_xl_here = mad_ir_xl_active .and. mad_ir_xl_collect .and. is_dipole_model &
+                          .and. do_derivatives .and. n_sites > 0
+         do_mad_here = mad_ir_collect .and. mad_ir_need_dmu .and. is_dipole_model &
+                       .and. do_derivatives .and. n_sites > 0
+         do_mad_here = do_mad_here .or. do_mad_xl_here
+         need_angles = do_mad_here .or. .not. soap_angles_from_vectors
+
 !   Second, we build all the new neighbors list stuff with the correct subset of information
          allocate (n_neigh(1:n_sites))
          allocate (species_multiplicity(1:n_sites))
@@ -1013,8 +1024,23 @@ contains
                      j2 = j2 + 1
                      k2 = k2 + 1
                      rjs(k2) = rjs0(k)
-                     phis(k2) = phis0(k)
-                     thetas(k2) = thetas0(k)
+!         The host list forms no angles; for their readers they are formed
+!         here as build_neighbors_list would.
+                     if (need_angles .and. j > 1) then
+                        if (dabs(xyz0(3, k)) >= rjs0(k)) then
+                           if (xyz0(3, k) > 0.d0) then
+                              thetas(k2) = 0.d0
+                           else
+                              thetas(k2) = dacos(-1.d0)
+                           end if
+                        else
+                           thetas(k2) = dacos(xyz0(3, k)/rjs0(k))
+                        end if
+                        phis(k2) = datan2(xyz0(2, k), xyz0(1, k))
+                     else
+                        thetas(k2) = 0.d0
+                        phis(k2) = 0.d0
+                     end if
                      xyz(1:3, k2) = xyz0(1:3, k)
                      in_to_out_pairs(k2) = k
                      do i3 = 1, n_species
@@ -1066,11 +1092,6 @@ contains
 !   running.
 !   The extended-Lagrangian bias needs the same second derivatives; what it
 !   does with them differs (see below), not whether it wants them.
-         do_mad_xl_here = mad_ir_xl_active .and. mad_ir_xl_collect .and. is_dipole_model &
-                          .and. do_derivatives .and. n_sites > 0
-         do_mad_here = mad_ir_collect .and. mad_ir_need_dmu .and. is_dipole_model &
-                       .and. do_derivatives .and. n_sites > 0
-         do_mad_here = do_mad_here .or. do_mad_xl_here
          soap_hessian_enabled = do_mad_here
 
          if (n_sites > 0) then
@@ -1079,7 +1100,7 @@ contains
                           atom_sigma_r, atom_sigma_r_scaling, atom_sigma_t, atom_sigma_t_scaling, &
                           amplitude_scaling, radial_enhancement, central_weight, basis, scaling_mode, do_timing, &
                           do_derivatives, compress_soap, compress_P_nonzero, compress_P_i, compress_P_j, &
-                          compress_P_el, soap, soap_cart_der, contract)
+                          compress_P_el, soap, soap_cart_der, contract, xyz=xyz)
          end if
          soap_hessian_enabled = .false.
 

@@ -675,7 +675,7 @@ contains
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
                                 state%n_sites, state%indices, &
-                                nl%rebuild_neighbors_list, dom%do_list, comm%rank, soap_cutoff(model))
+                                nl%rebuild_neighbors_list, dom%do_list, comm%rank, list_angle_cutoff(model))
       if (nl%rebuild_neighbors_list) then
          !     Get total number of atom pairs
          call comm_allgather(comm, nl%n_atom_pairs, dom%n_atom_pairs_by_rank)
@@ -829,7 +829,7 @@ contains
                                 pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                state%n_sites, state%indices, .true., dom%do_list, comm%rank, soap_cutoff(model))
+                                state%n_sites, state%indices, .true., dom%do_list, comm%rank, list_angle_cutoff(model))
 
       allocate (pairs(1:n_ranks))
       call comm_allgather(dom%legacy%local, nl%n_atom_pairs, pairs)
@@ -943,7 +943,7 @@ contains
                                    pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                    nl%n_atom_pairs, nl%rjs, &
                                    nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                   state%n_sites, state%indices, .false., dom%do_list, comm%rank, soap_cutoff(model))
+                                   state%n_sites, state%indices, .false., dom%do_list, comm%rank, list_angle_cutoff(model))
          return
       end if
 
@@ -1058,7 +1058,7 @@ contains
                                 pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                state%n_sites, state%indices, .false., dom%do_list, comm%rank, soap_cutoff(model))
+                                state%n_sites, state%indices, .false., dom%do_list, comm%rank, list_angle_cutoff(model))
    end subroutine legacy_reuse
 
 !  The contiguous block of n sites that rank r of n_ranks handles; the first
@@ -1082,17 +1082,19 @@ contains
 !  Make every rank's copy of the per-site properties whole. Replicated data:
 !  each rank computed its own sites and left zeros elsewhere, so a sum is the
 !  whole reduction; rank 0 sums and broadcasts.
-!  The furthest SOAP reaches: the list builds give polar angles, which only
-!  SOAP reads, to pairs within it. 0 without SOAP.
-   pure real(dp) function soap_cutoff(model)
+!  The distance within which the list builds form pair angles: SOAP's reach on
+!  the device; 0 on the host, where get_gap_soap forms them as needed.
+   pure real(dp) function list_angle_cutoff(model)
       type(model_t), intent(in) :: model
       integer :: k
 
-      soap_cutoff = 0.d0
+      list_angle_cutoff = 0.d0
+#ifdef _GPU
       do k = 1, model%n_soap_turbo
-         soap_cutoff = max(soap_cutoff, model%soap_turbo_hypers(k)%rcut_max)
+         list_angle_cutoff = max(list_angle_cutoff, model%soap_turbo_hypers(k)%rcut_max)
       end do
-   end function soap_cutoff
+#endif
+   end function list_angle_cutoff
 
    subroutine domain_complete_sites(dom, comm, res, state, params, model, time)
       type(domain_t), intent(inout) :: dom
