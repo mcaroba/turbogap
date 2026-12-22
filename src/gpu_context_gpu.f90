@@ -108,6 +108,13 @@ contains
 !     makes this 1.
       n_devices = max(1, int(gpu_device_count()))
       n_ranks_on_device = ranks_sharing_device(ntasks, n_devices)
+!     Ranks sharing a card without the MPS daemon time-slice it; with MPS their
+!     kernels and host phases overlap.
+      if (n_ranks_on_device > 1 .and. rank == 0 .and. .not. mps_running()) then
+         write (*, '(A,I0,A)') ' <<<< GPU >>>> ', n_ranks_on_device, ' ranks share each GPU without the MPS daemon, '// &
+            'so their kernels take turns on it;'
+         write (*, '(A)') ' <<<< GPU >>>> start it (nvidia-cuda-mps-control -d) to run them side by side'
+      end if
 
       if (params%gpu_mem_fraction <= 0.d0) then
 !        Opted out: the input's own max_Gbytes_per_process and gpu_n_batches
@@ -171,6 +178,18 @@ contains
       call gpu_mem_set_hint(params%max_Gbytes_per_process, params%gpu_n_batches)
 
    end subroutine gpu_memory_budget_init
+
+!  Whether the MPS daemon is up, by its pid file in CUDA_MPS_PIPE_DIRECTORY
+!  (/tmp/nvidia-mps by default); the control socket can outlive the daemon.
+   logical function mps_running()
+      character(len=4096) :: dir
+      integer :: n
+      integer :: stat
+
+      call get_environment_variable("CUDA_MPS_PIPE_DIRECTORY", dir, length=n, status=stat)
+      if (stat /= 0 .or. n == 0) dir = "/tmp/nvidia-mps"
+      inquire (file=trim(dir)//"/nvidia-cuda-mps-control.pid", exist=mps_running)
+   end function mps_running
 
 !  The ranks on this node driving the same card as this one. Dividing the rank
 !  count by the visible devices is right only when every rank sees every card:
