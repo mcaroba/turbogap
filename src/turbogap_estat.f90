@@ -220,6 +220,8 @@ contains
 !                 estat_gsf is the only case that reaches this code, it is an
 !                 xfail, and it exhausts device memory before finishing.
 !
+!                 charges_d is uploaded on gpu_stream; the batch streams do not wait for it.
+                  call gpu_stream_sync(gpu_stream)
 !                 !$OMP PARALLEL DO num_threads(n_omp) DEFAULT(SHARED) &
 !                 !$OMP PRIVATE(i, omp_task, this_i_beg, this_i_end, this_j_beg, this_j_end, n_sites_temp, n_pairs_temp)
 
@@ -266,6 +268,8 @@ contains
                   !     !$OMP END PARALLEL DO
                   deallocate (gpu_neigh)
 
+!                 The batch streams may still read charges_d.
+                  call gpu_device_sync()
                   call gpu_free_async(charges_d, gpu_stream)
                   deallocate (charges_temp)
 
