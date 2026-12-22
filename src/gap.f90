@@ -259,7 +259,14 @@ contains
       call gpu_malloc_async(energies_d, st_energies, gpu_stream)
 
       call gpu_blas_mmul_t_n(cublas_handle, Qs_d, soap_d, kernels_d, n_sparse, n_soap, n_sites)
-      call gpu_kernels_pow(kernels_d, kernels_copy_d, zeta, size_kernels, gpu_stream)
+!     With forces, kernels^(zeta-1) in the same pass as kernels^zeta.
+      mzetam = zeta - 1
+      if (do_forces) then
+         call gpu_malloc_async(kernels_der_d, st_kernels, gpu_stream)
+         call gpu_kernels_pow2(kernels_d, kernels_copy_d, zeta, kernels_der_d, mzetam, size_kernels, gpu_stream)
+      else
+         call gpu_kernels_pow(kernels_d, kernels_copy_d, zeta, size_kernels, gpu_stream)
+      end if
       call gpu_blas_mvmul_n(cublas_handle, kernels_copy_d, alphas_d, energies_d, n_sites, n_sparse)
 
       call gpu_axpe(energies_d, cdelta_ene, e0, size_energies, gpu_stream)
@@ -271,14 +278,10 @@ contains
 
          st_soap = size_soap*sizeof(Qss(1, 1))
 
-         call gpu_malloc_async(kernels_der_d, st_kernels, gpu_stream)
          call gpu_malloc_async(Qss_d, st_soap, gpu_stream)
          call gpu_malloc_async(Qs_copy_d, st_Qs, gpu_stream)
 
          call cpy_dtod(Qs_d, Qs_copy_d, st_Qs, gpu_stream)
-
-         mzetam = zeta - 1
-         call gpu_kernels_pow(kernels_d, kernels_der_d, mzetam, size_kernels, gpu_stream)
 
          if (n_sites < n_soap) then
             call gpu_matvect(kernels_der_d, alphas_d, n_sites, n_sparse, gpu_stream)

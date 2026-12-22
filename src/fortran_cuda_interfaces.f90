@@ -189,6 +189,18 @@ MODULE F_B_C
          real(c_double), value :: zeta
       end subroutine
 
+      subroutine gpu_kernels_pow2(A, B, zeta, C, zeta2, N, gpu_stream) bind(C, name="gpu_kernels_pow2")
+         use iso_c_binding
+         implicit none
+         type(c_ptr), value :: A
+         type(c_ptr), value :: B
+         type(c_ptr), value :: C
+         type(c_ptr) :: gpu_stream
+         integer(c_int), value :: N
+         real(c_double), value :: zeta
+         real(c_double), value :: zeta2
+      end subroutine
+
       subroutine gpu_zero_trunc(V, n_floored, N, gpu_stream) bind(C, name="gpu_zero_trunc")
          use iso_c_binding
          implicit none
