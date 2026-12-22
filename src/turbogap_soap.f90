@@ -54,7 +54,7 @@ module turbogap_soap
    use gpu_context, only: gpu_stream
    use soap_turbo_desc, only: get_species_supercell
    use gap_interface, only: soap_batch_t, prepare_gap_soap_batch
-!$ use omp_lib, only: omp_get_thread_num
+!$ use omp_lib, only: omp_get_thread_num, omp_get_max_threads
 #endif
 
    implicit none
@@ -121,8 +121,15 @@ contains
       integer :: n_sp
       integer, allocatable :: species_supercell(:, :)
       integer, allocatable :: species_multiplicity_supercell(:)
-      type(soap_batch_t) :: batch(2)
-      integer :: cur
+!     batch_done(j) = 1 once a worker has prepared batches(j).
+      type(soap_batch_t), allocatable :: batches(:)
+      integer, allocatable :: batch_done(:)
+      integer :: next_batch
+      integer :: n_workers
+      integer :: done_flag
+      logical, allocatable :: soap_central(:)
+      integer, save :: n_split_reported = 0
+      real(dp) :: soap_need_gb
       integer :: tid
       logical :: overlap
 #endif
@@ -148,6 +155,15 @@ contains
                                                   params%max_Gbytes_per_process, i_beg_list, &
                                                   i_end_list, j_beg_list, j_end_list)
          else
+!           Only central sites reach the device; contract is get_gap_soap's test.
+            if (allocated(soap_central)) deallocate (soap_central)
+            allocate (soap_central(1:dom%i_end - dom%i_beg + 1))
+            if (model%soap_turbo_hypers(i)%central_species == 0 .or. .not. params%all_atoms) then
+               soap_central = .true.
+            else
+               soap_central = state%xyz_species(dom%i_beg:dom%i_end) == &
+                  model%soap_turbo_hypers(i)%species_types(model%soap_turbo_hypers(i)%central_species)
+            end if
             call get_number_of_atom_pairs(nl%n_neigh(dom%i_beg:dom%i_end), nl%rjs(dom%j_beg:j_end), &
                                           model%soap_turbo_hypers(i)%rcut_max, &
                                           model%soap_turbo_hypers(i)%l_max, &
@@ -155,7 +171,16 @@ contains
                                           model%soap_turbo_hypers(i)%dim, &
                                           model%soap_turbo_hypers(i)%n_species, &
                                           params%max_Gbytes_per_process, i_beg_list, &
-                                          i_end_list, j_beg_list, j_end_list)
+                                          i_end_list, j_beg_list, j_end_list, central=soap_central, &
+                                          contract=params%do_derivatives .and. .not. params%write_derivatives &
+                                          .and. .not. model%soap_turbo_hypers(i)%is_dipole_model, &
+                                          n_sparse=model%soap_turbo_hypers(i)%n_sparse, estimated_gb=soap_need_gb)
+            if (comm%rank == 0 .and. i > n_split_reported) then
+               write (*, '(A,I0,A,F8.3,A,I0,A,I0,A,I0,A)') ' <<<< GPU MEM >>>> soap_turbo descriptor ', i, &
+                  ': ~', soap_need_gb, ' GB on the device -> ', size(i_beg_list), ' batch(es) on rank 0 (n_soap ', &
+                  model%soap_turbo_hypers(i)%dim, ', n_sparse ', model%soap_turbo_hypers(i)%n_sparse, ')'
+               n_split_reported = i
+            end if
          end if
 
          n_sp = model%soap_turbo_hypers(i)%n_species
@@ -233,64 +258,78 @@ contains
                                     species_multiplicity_supercell)
 !        which_atom rebuilds the multiplicities as it goes, so it cannot share them.
          overlap = params%all_atoms .and. size(i_beg_list) > 1
-         cur = 1
+!        Thread 0 holds the device and MPI and runs the batches in order while
+!        the other threads prepare batches 2 onwards.
+         allocate (batches(1:size(i_beg_list)), batch_done(1:size(i_beg_list)))
+         batch_done = 0
+         next_batch = 2
+         n_workers = 0
+!$       if (overlap) n_workers = max(1, omp_get_max_threads() - 1)
+!$omp parallel num_threads(n_workers + 1) if (n_workers > 0) default(shared) private(tid)
+         tid = 0
+!$       tid = omp_get_thread_num()
+         if (tid > 0) then
+            call prepare_worker()
+         else
 #endif
 
-         do j = 1, size(i_beg_list)
-            this_i_beg = dom%i_beg - 1 + i_beg_list(j)
-            this_i_end = dom%i_beg - 1 + i_end_list(j)
-            this_j_beg = dom%j_beg - 1 + j_beg_list(j)
-            this_j_end = dom%j_beg - 1 + j_end_list(j)
-            this_n_sites_mpi = this_i_end - this_i_beg + 1
-            call time_start(time%soap_solo)
+            do j = 1, size(i_beg_list)
+               this_i_beg = dom%i_beg - 1 + i_beg_list(j)
+               this_i_end = dom%i_beg - 1 + i_end_list(j)
+               this_j_beg = dom%j_beg - 1 + j_beg_list(j)
+               this_j_end = dom%j_beg - 1 + j_end_list(j)
+               this_n_sites_mpi = this_i_end - this_i_beg + 1
+               call time_start(time%soap_solo)
 #ifndef _GPU
 !           Host-only scratch: the device backend writes energies_soap,
 !           forces_soap and the dipole arrays itself and is never handed these,
 !           so zeroing them and adding them back moves zeros.
-            res%this_energies = 0.d0
-            if (params%do_forces) then
-               res%this_forces = 0.d0
-            end if
-            if (model%soap_turbo_hypers(i)%is_dipole_model) then
-               res%this_local_dipoles = 0.d0
-               res%this_energies_dipole = 0.d0
-            end if
-#endif
-            if (params%do_forces) then
-               res%this_virial = 0.d0
-            end if
-            if (model%soap_turbo_hypers(i)%has_local_properties) then
-#ifndef _GPU
-               res%this_local_properties = 0.d0
+               res%this_energies = 0.d0
+               if (params%do_forces) then
+                  res%this_forces = 0.d0
+               end if
+               if (model%soap_turbo_hypers(i)%is_dipole_model) then
+                  res%this_local_dipoles = 0.d0
+                  res%this_energies_dipole = 0.d0
+               end if
 #endif
                if (params%do_forces) then
+                  res%this_virial = 0.d0
+               end if
+               if (model%soap_turbo_hypers(i)%has_local_properties) then
+#ifndef _GPU
+                  res%this_local_properties = 0.d0
+#endif
+                  if (params%do_forces) then
 !                 Pair-wide, and the backend gets a pointer to this batch's
 !                 slice of it, so only that slice can have been written. Read
 !                 back only under the same condition as here.
-                  if (any(model%soap_turbo_hypers(i)%local_property_models(:)%do_derivatives)) then
-                     res%this_local_properties_cart_der(:, this_j_beg:this_j_end, :) = 0.d0
+                     if (any(model%soap_turbo_hypers(i)%local_property_models(:)%do_derivatives)) then
+                        res%this_local_properties_cart_der(:, this_j_beg:this_j_end, :) = 0.d0
+                     end if
+                     !             I don't remember why this needs a pointer <----------------------------------------- CHECK
+                     nullify (res%this_local_properties_cart_der_pt)
+                     res%this_local_properties_cart_der_pt =>&
+                          & res%this_local_properties_cart_der(1:3,&
+                          & this_j_beg:this_j_end, 1:params&
+                          &%n_local_properties)
                   end if
-                  !             I don't remember why this needs a pointer <----------------------------------------- CHECK
-                  nullify (res%this_local_properties_cart_der_pt)
-                  res%this_local_properties_cart_der_pt =>&
-                       & res%this_local_properties_cart_der(1:3,&
-                       & this_j_beg:this_j_end, 1:params&
-                       &%n_local_properties)
                end if
-            end if
-            call time_end(time%soap_solo)
+               call time_end(time%soap_solo)
 
 #ifdef _GPU
 !           Local properties go straight into the total: the device adds each
 !           batch's sites into it once, so a zeroed whole-structure scratch added
 !           back per batch, O(batches x sites), gave the same bits.
-!           Thread 0, which holds the device and MPI, runs this batch; thread 1
-!           meanwhile does the next batch's host-side preparation, which the
-!           device would otherwise wait for.
-!$omp parallel num_threads(2) if (overlap) default(shared) private(tid)
-            tid = 0
-!$          tid = omp_get_thread_num()
-            if (tid == 0) then
+!           Without workers get_gap_soap prepares the batch itself.
+               if (n_workers > 0 .and. j > 1) then
+                  do
+!$omp atomic read
+                     done_flag = batch_done(j)
+                     if (done_flag == 1) exit
+                  end do
+!$omp flush
+               end if
                call get_gap_soap( &
                   n_sparse, state%n_sites, this_n_sites_mpi, nl%n_neigh(this_i_beg:this_i_end), &
                   nl%neighbors_list(this_j_beg:this_j_end), model%soap_turbo_hypers(i)%n_species, &
@@ -317,93 +356,93 @@ contains
                   model%soap_turbo_hypers(i)%st_S_d, model%soap_turbo_hypers(i)%st_multiplicity_array_d, &
                   model%soap_turbo_hypers(i)%recompute_basis, time%local_prop, &
                   model%soap_turbo_hypers(i)%is_dipole_model, res%local_dipoles, res%energies_dipole, &
-                  species_supercell, species_multiplicity_supercell, batch(cur))
-            else if (j < size(i_beg_list)) then
-               call prepare_batch(j + 1, batch(3 - cur))
-            end if
-!$omp end parallel
-            cur = 3 - cur
+                  species_supercell, species_multiplicity_supercell, batches(j))
 #else
-            soap_contract_on = params%soap_contract
-            call soap_backend_begin(model%soap_turbo_hypers(i))
-            call get_gap_soap(state%n_sites, this_n_sites_mpi, nl%n_neigh(this_i_beg:this_i_end), &
-               nl%neighbors_list(this_j_beg:this_j_end), &
-                 model%soap_turbo_hypers(i)%n_species, model%soap_turbo_hypers(i)%species_types, &
-                 nl%rjs(this_j_beg:this_j_end), nl%thetas(this_j_beg:this_j_end), nl%phis(this_j_beg:this_j_end), &
-                 nl%xyz(1:3, this_j_beg:this_j_end), &
-                 model%soap_turbo_hypers(i)%alpha_max, &
-                 model%soap_turbo_hypers(i)%l_max, model%soap_turbo_hypers(i)%dim, model%soap_turbo_hypers(i)%rcut_hard, &
-                 model%soap_turbo_hypers(i)%rcut_soft, model%soap_turbo_hypers(i)%nf, &
-                    model%soap_turbo_hypers(i)%global_scaling, &
-                 model%soap_turbo_hypers(i)%atom_sigma_r, model%soap_turbo_hypers(i)%atom_sigma_r_scaling, &
-                 model%soap_turbo_hypers(i)%atom_sigma_t, model%soap_turbo_hypers(i)%atom_sigma_t_scaling, &
-                 model%soap_turbo_hypers(i)%amplitude_scaling, model%soap_turbo_hypers(i)%radial_enhancement, &
-                 model%soap_turbo_hypers(i)%central_weight, model%soap_turbo_hypers(i)%basis, &
-                 model%soap_turbo_hypers(i)%scaling_mode, params%do_timing, params%do_derivatives, params%do_forces, &
-                 params%do_prediction, params%write_soap, params%write_derivatives, &
-                 model%soap_turbo_hypers(i)%compress_soap, model%soap_turbo_hypers(i)%compress_P_nonzero, &
-                 model%soap_turbo_hypers(i)%compress_P_i, model%soap_turbo_hypers(i)%compress_P_j, &
-                 model%soap_turbo_hypers(i)%compress_P_el, &
-                 model%soap_turbo_hypers(i)%delta, model%soap_turbo_hypers(i)%zeta, model%soap_turbo_hypers(i)%central_species, &
-                 state%xyz_species(this_i_beg:this_i_end), state%xyz_species_supercell, &
-                 params%all_atoms, params%which_atom, state%indices, soap, soap_cart_der, &
-                 der_neighbors, der_neighbors_list, &
-                 & model%soap_turbo_hypers(i)%has_local_properties,&
-                 & model%soap_turbo_hypers(i)%n_local_properties,&
-                 & model%soap_turbo_hypers(i)%local_property_models,&
-                 & res%this_energies, res%this_forces, res%this_local_properties_pt,&
-                 & res%this_local_properties_cart_der_pt,&
-                 & model%local_property_indexes, this_i_beg, this_i_end, this_j_beg, this_j_end, &
-                 & res%this_virial, n_lp_count, model%soap_turbo_hypers(i)%is_dipole_model, &
-                 & res%this_local_dipoles, res%this_energies_dipole)
+               soap_contract_on = params%soap_contract
+               call soap_backend_begin(model%soap_turbo_hypers(i))
+               call get_gap_soap(state%n_sites, this_n_sites_mpi, nl%n_neigh(this_i_beg:this_i_end), &
+                  nl%neighbors_list(this_j_beg:this_j_end), &
+                    model%soap_turbo_hypers(i)%n_species, model%soap_turbo_hypers(i)%species_types, &
+                    nl%rjs(this_j_beg:this_j_end), nl%thetas(this_j_beg:this_j_end), nl%phis(this_j_beg:this_j_end), &
+                    nl%xyz(1:3, this_j_beg:this_j_end), &
+                    model%soap_turbo_hypers(i)%alpha_max, &
+                    model%soap_turbo_hypers(i)%l_max, model%soap_turbo_hypers(i)%dim, model%soap_turbo_hypers(i)%rcut_hard, &
+                    model%soap_turbo_hypers(i)%rcut_soft, model%soap_turbo_hypers(i)%nf, &
+                       model%soap_turbo_hypers(i)%global_scaling, &
+                    model%soap_turbo_hypers(i)%atom_sigma_r, model%soap_turbo_hypers(i)%atom_sigma_r_scaling, &
+                    model%soap_turbo_hypers(i)%atom_sigma_t, model%soap_turbo_hypers(i)%atom_sigma_t_scaling, &
+                    model%soap_turbo_hypers(i)%amplitude_scaling, model%soap_turbo_hypers(i)%radial_enhancement, &
+                    model%soap_turbo_hypers(i)%central_weight, model%soap_turbo_hypers(i)%basis, &
+                    model%soap_turbo_hypers(i)%scaling_mode, params%do_timing, params%do_derivatives, params%do_forces, &
+                    params%do_prediction, params%write_soap, params%write_derivatives, &
+                    model%soap_turbo_hypers(i)%compress_soap, model%soap_turbo_hypers(i)%compress_P_nonzero, &
+                    model%soap_turbo_hypers(i)%compress_P_i, model%soap_turbo_hypers(i)%compress_P_j, &
+                    model%soap_turbo_hypers(i)%compress_P_el, &
+                    model%soap_turbo_hypers(i)%delta, model%soap_turbo_hypers(i)%zeta, model%soap_turbo_hypers(i)%central_species, &
+                    state%xyz_species(this_i_beg:this_i_end), state%xyz_species_supercell, &
+                    params%all_atoms, params%which_atom, state%indices, soap, soap_cart_der, &
+                    der_neighbors, der_neighbors_list, &
+                    & model%soap_turbo_hypers(i)%has_local_properties,&
+                    & model%soap_turbo_hypers(i)%n_local_properties,&
+                    & model%soap_turbo_hypers(i)%local_property_models,&
+                    & res%this_energies, res%this_forces, res%this_local_properties_pt,&
+                    & res%this_local_properties_cart_der_pt,&
+                    & model%local_property_indexes, this_i_beg, this_i_end, this_j_beg, this_j_end, &
+                    & res%this_virial, n_lp_count, model%soap_turbo_hypers(i)%is_dipole_model, &
+                    & res%this_local_dipoles, res%this_energies_dipole)
 
-            call soap_backend_end()
+               call soap_backend_end()
 #endif
 
-            ! We can have a pointer to specific parts of this_local_properties array to then
+               ! We can have a pointer to specific parts of this_local_properties array to then
 
 !              A dipole descriptor leaves this_energies and this_forces at the
 !              zero they were set to above -- get_gap_soap never writes them --
 !              so its fictitious energy stays out of energies_soap and its
 !              gradient out of forces_soap. It is carried separately.
 #ifndef _GPU
-            res%energies_soap = res%energies_soap + res%this_energies
+               res%energies_soap = res%energies_soap + res%this_energies
 
-            if (model%soap_turbo_hypers(i)%is_dipole_model) then
-               res%local_dipoles = res%local_dipoles + res%this_local_dipoles
-               res%energies_dipole = res%energies_dipole + res%this_energies_dipole
-            end if
-#endif
-
-            if (model%soap_turbo_hypers(i)%has_local_properties) then
-
-#ifndef _GPU
-               res%local_properties(:, :) = res%local_properties(:, :) + res%this_local_properties(:, :)
-#endif
-               if (any(model%soap_turbo_hypers(i)&
-                    &%local_property_models(:)%do_derivatives) &
-                    & .and. params%do_derivatives) then
-                  if (size(full_pair) > 0) then
-                     do kp = this_j_beg, this_j_end
-                        res%local_properties_cart_der(:, full_pair(kp), :) = &
-                           res%local_properties_cart_der(:, full_pair(kp), :) + &
-                           res%this_local_properties_cart_der(:, kp, :)
-                     end do
-                  else
-                     res%local_properties_cart_der(:, this_j_beg:this_j_end, :) =&
-                          & res%local_properties_cart_der(:, this_j_beg:this_j_end, :) +&
-                          & res%this_local_properties_cart_der(:, this_j_beg:this_j_end, :)
-                  end if
+               if (model%soap_turbo_hypers(i)%is_dipole_model) then
+                  res%local_dipoles = res%local_dipoles + res%this_local_dipoles
+                  res%energies_dipole = res%energies_dipole + res%this_energies_dipole
                end if
-
-            end if
-            if (params%do_forces) then
-#ifndef _GPU
-               res%forces_soap = res%forces_soap + res%this_forces
 #endif
-               res%virial_soap = res%virial_soap + res%this_virial
-            end if
-         end do
+
+               if (model%soap_turbo_hypers(i)%has_local_properties) then
+
+#ifndef _GPU
+                  res%local_properties(:, :) = res%local_properties(:, :) + res%this_local_properties(:, :)
+#endif
+                  if (any(model%soap_turbo_hypers(i)&
+                       &%local_property_models(:)%do_derivatives) &
+                       & .and. params%do_derivatives) then
+                     if (size(full_pair) > 0) then
+                        do kp = this_j_beg, this_j_end
+                           res%local_properties_cart_der(:, full_pair(kp), :) = &
+                              res%local_properties_cart_der(:, full_pair(kp), :) + &
+                              res%this_local_properties_cart_der(:, kp, :)
+                        end do
+                     else
+                        res%local_properties_cart_der(:, this_j_beg:this_j_end, :) =&
+                             & res%local_properties_cart_der(:, this_j_beg:this_j_end, :) +&
+                             & res%this_local_properties_cart_der(:, this_j_beg:this_j_end, :)
+                     end if
+                  end if
+
+               end if
+               if (params%do_forces) then
+#ifndef _GPU
+                  res%forces_soap = res%forces_soap + res%this_forces
+#endif
+                  res%virial_soap = res%virial_soap + res%this_virial
+               end if
+            end do
+#ifdef _GPU
+         end if
+!$omp end parallel
+         deallocate (batches, batch_done)
+#endif
          n_lp_count = n_lp_count + model%soap_turbo_hypers(i)%n_local_properties
 
 #ifdef _GPU
@@ -536,6 +575,22 @@ contains
                                      params%which_atom, state%indices, species_supercell, &
                                      species_multiplicity_supercell, b)
       end subroutine prepare_batch
+
+!     The flush before batch_done(jb) publishes the batch to thread 0.
+      subroutine prepare_worker()
+         integer :: jb
+         do
+!$omp atomic capture
+            jb = next_batch
+            next_batch = next_batch + 1
+!$omp end atomic
+            if (jb > size(i_beg_list)) exit
+            call prepare_batch(jb, batches(jb))
+!$omp flush
+!$omp atomic write
+            batch_done(jb) = 1
+         end do
+      end subroutine prepare_worker
 #endif
    end subroutine compute_soap
 

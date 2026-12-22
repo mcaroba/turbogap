@@ -44,6 +44,10 @@ module neighbors
 !  the run.
    real(dp), parameter :: SOAP_BATCH_SAFETY = 1.10d0
 
+!  Most central sites in one GPU SOAP batch: the device waits for the first
+!  batch's host preparation, so smaller ones start it sooner.
+   integer, parameter :: SOAP_BATCH_SITES = 8192
+
 !  Floor on the room made for one site's neighbours, on top of a quarter over
 !  the mean density. Too small only costs the search a second time.
    integer, parameter :: NEIGHBOR_CAP_SLACK = 16
@@ -966,6 +970,40 @@ contains
 
    end subroutine soap_batch_memory_model
 
+!  Device bytes per pair and per site when get_gap_soap contracts (no
+!  soap_cart_der), every buffer counted as live at once: an upper bound.
+   subroutine soap_batch_memory_model_contract(l_max, n_max, n_soap, n_species, n_sparse, &
+                                               bytes_per_pair, bytes_per_site)
+      implicit none
+
+      integer, intent(in) :: l_max
+      integer, intent(in) :: n_max
+      integer, intent(in) :: n_soap
+      integer, intent(in) :: n_species
+      integer, intent(in) :: n_sparse
+      real(dp), intent(out) :: bytes_per_pair
+      real(dp), intent(out) :: bytes_per_site
+
+      integer :: k_max
+
+      k_max = 1 + l_max*(l_max + 1)/2 + l_max
+
+      bytes_per_pair = 16.d0*dfloat(n_max) & ! radial coefficients and their derivatives
+                       + 24.d0*dfloat(n_max) + 16.d0 & ! radial temporaries
+                       + 16.d0*dfloat(k_max) & ! angular coefficients
+                       + 8.d0*dfloat(k_max + l_max + 1) & ! plm and prefl
+                       + 8.d0*dfloat(2*l_max + 6) + 4.d0 & ! angular record
+                       + 24.d0*dfloat(n_max) & ! contraction part_d
+                       + 5.d0*dfloat(n_species) & ! species masks
+                       + 128.d0 ! geometry, pair indices, scatter order
+
+      bytes_per_site = 32.d0*dfloat(k_max)*dfloat(n_max) & ! cnk and the contraction's H
+                       + 24.d0*dfloat(n_soap) & ! soap, Qss, Gp
+                       + 24.d0*dfloat(n_sparse) & ! kernels and their derivatives
+                       + 80.d0 ! energies, forces, virial share, indices
+
+   end subroutine soap_batch_memory_model_contract
+
    subroutine get_number_of_atom_pairs_batches(n_batches, n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                                max_Gbytes_per_process, &
                                                i_beg_list, i_end_list, j_beg_list, j_end_list)
@@ -1147,9 +1185,12 @@ contains
 
       end subroutine
 #ifdef _GPU
+!  central: the sites this descriptor is centred on, the only ones counted.
+!  contract with n_sparse: soap_batch_memory_model_contract.
       subroutine get_number_of_atom_pairs(n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                           max_Gbytes_per_process, &
-                                          i_beg_list, i_end_list, j_beg_list, j_end_list)
+                                          i_beg_list, i_end_list, j_beg_list, j_end_list, &
+                                          central, contract, n_sparse, estimated_gb)
 
          implicit none
 
@@ -1161,6 +1202,10 @@ contains
          integer, intent(in) :: n_max
          integer, intent(in) :: n_soap
          integer, intent(in) :: n_species
+         logical, intent(in), optional :: central(:)
+         logical, intent(in), optional :: contract
+         integer, intent(in), optional :: n_sparse
+         real(dp), intent(out), optional :: estimated_gb
 
          integer, allocatable, intent(out) :: i_beg_list(:)
          integer, allocatable, intent(out) :: i_end_list(:)
@@ -1184,6 +1229,8 @@ contains
          integer :: n_atom_pairs_in
          integer, allocatable :: k_start(:)
          integer, allocatable :: n_in(:)
+         integer :: n_central
+         logical :: use_contract
 
          n_sites = size(n_neigh)
          n_atom_pairs = size(rjs)
@@ -1205,17 +1252,37 @@ contains
             end do
          end do
          !$omp end parallel do
+         n_central = n_sites
+         if (present(central)) then
+            do i = 1, n_sites
+               if (.not. central(i)) n_in(i) = 0
+            end do
+            n_central = count(central(1:n_sites))
+         end if
          n_atom_pairs_in = sum(n_in)
 
          k_max = 1 + l_max*(l_max + 1)/2 + l_max
 !   What the descriptor path will actually allocate for these pairs and sites,
 !   enumerated in soap_batch_memory_model rather than folded into one constant.
-         call soap_batch_memory_model(l_max, n_max, n_soap, n_species, bytes_per_pair, bytes_per_site)
+         use_contract = .false.
+         if (present(contract) .and. present(n_sparse)) use_contract = contract
+         if (use_contract) then
+            call soap_batch_memory_model_contract(l_max, n_max, n_soap, n_species, n_sparse, &
+                                                  bytes_per_pair, bytes_per_site)
+         else
+            call soap_batch_memory_model(l_max, n_max, n_soap, n_species, bytes_per_pair, bytes_per_site)
+         end if
          estimated_memory_in_Gbytes = SOAP_BATCH_SAFETY* &
                                       (dfloat(n_atom_pairs_in)*bytes_per_pair &
-                                       + dfloat(n_sites)*bytes_per_site)/1024.d0**3
+                                       + dfloat(n_central)*bytes_per_site)/1024.d0**3
+         if (present(estimated_gb)) estimated_gb = estimated_memory_in_Gbytes
          mem_ratio = estimated_memory_in_Gbytes/max_Gbytes_per_process
          n_chunks = ceiling(mem_ratio)
+!   get_gap_soap is called even with no central site; two batches or more let
+!   the host prepare one while the device runs another.
+         if (n_sites > 0) n_chunks = max(1, n_chunks)
+         if (n_central >= 2) n_chunks = max(2, n_chunks)
+         n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES - 1)/SOAP_BATCH_SITES)
          if (n_chunks > n_sites) then
             n_chunks = n_sites
          end if
