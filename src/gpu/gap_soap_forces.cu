@@ -295,3 +295,31 @@ extern "C" void gpu_soap_dipole(int n_sites, double* Qss_d, int n_soap, int* beg
 
   return;
 }
+
+// One batch's energies, forces and virial added into the device totals, site i
+// into in_to_out_site[i] (1-based), one addition per element as the host's loops
+// made: the map is one-to-one within a batch. forces_d, virial_d may be null.
+extern "C" void gpu_soap_accumulate(int n_sites, int n_all, const int* i2o_d, const double* energies_d, const double* forces_d,
+                                    const double* virial_d, double* acc_e_d, double* acc_f_d, double* acc_v_d,
+                                    hipStream_t* stream) {
+  if (n_sites > 0)
+    tg_parallel_for(
+        "turbogap_soap_acc_energies", n_sites, stream,
+        TG_LAMBDA(const int i) {
+          const int o = i2o_d[i] - 1;
+          acc_e_d[o] = acc_e_d[o] + energies_d[i];
+        },
+        tpb);
+  if (forces_d != nullptr && n_all > 0)
+    tg_parallel_for(
+        "turbogap_soap_acc_forces", n_all, stream,
+        TG_LAMBDA(const int i) {
+          const int o = i2o_d[i] - 1;
+          acc_f_d[3 * o] = acc_f_d[3 * o] + forces_d[3 * i];
+          acc_f_d[3 * o + 1] = acc_f_d[3 * o + 1] + forces_d[3 * i + 1];
+          acc_f_d[3 * o + 2] = acc_f_d[3 * o + 2] + forces_d[3 * i + 2];
+        },
+        tpb);
+  if (virial_d != nullptr)
+    tg_parallel_for("turbogap_soap_acc_virial", 9, stream, TG_LAMBDA(const int k) { acc_v_d[k] = acc_v_d[k] + virial_d[k]; }, tpb);
+}

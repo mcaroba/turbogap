@@ -98,7 +98,7 @@ contains
         time_get_soap, W_d, S_d, multiplicity_array_d,&
         & st_W_d, st_S_d, st_multiplicity_array_d,&
         & recompute_basis, time_local_prop, is_dipole_model, local_dipoles0,&
-        & energies_dipole0, species_supercell, species_multiplicity_supercell, prepared)
+        & energies_dipole0, species_supercell, species_multiplicity_supercell, prepared, acc_d)
 
       implicit none
 
@@ -167,6 +167,9 @@ contains
       integer, allocatable, intent(inout) :: species_multiplicity_supercell(:)
 !     Prepared by prepare_gap_soap_batch, possibly on another thread; prepared here if not.
       type(soap_batch_t), optional, intent(inout) :: prepared
+!     The evaluation's SOAP totals on the device, which the batch is added into;
+!     energies0, forces0 and virial are then left alone.
+      type(c_ptr), intent(in), optional :: acc_d(1:3)
       type(soap_batch_t) :: own
 
       real(dp), allocatable :: rjs(:)
@@ -380,19 +383,21 @@ contains
             energies = 0.d0
             if (do_forces) then
                allocate (forces(1:3, 1:n_all_sites))
-               forces = 0.d0
+               if (.not. present(acc_d)) forces = 0.d0
             end if
             if (n_sites > 0 .and. on_device) then
                call get_soap_energy_and_forces(n_sparse, soap, soap_cart_der, delta, zeta, 0.d0, &
                                                n_neigh, neighbors_list, xyz, do_forces, do_timing, &
                                                energies, forces, virial, solo_time_soap, &
-                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d, b_nl_d)
+                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d, b_nl_d, &
+                                               acc_d=acc_d, in_to_out_site=in_to_out_site)
                l_index_d = soap_l_index_d()
             else if (n_sites > 0) then
                call get_soap_energy_and_forces(n_sparse, soap, soap_cart_der, delta, zeta, 0.d0, &
                                                n_neigh, neighbors_list, xyz, do_forces, do_timing, &
                                                energies, forces, virial, solo_time_soap, &
-                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d)
+                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d, &
+                                               acc_d=acc_d, in_to_out_site=in_to_out_site)
                l_index_d = soap_l_index_d()
 
             end if
@@ -403,15 +408,17 @@ contains
 !           caller clearing and folding in a full-system scratch array per
 !           batch. in_to_out_site is injective within a batch, so no element is
 !           touched twice here and the sum cannot double-count.
-            do i = 1, n_sites
-               i2 = in_to_out_site(i)
-               energies0(i2) = energies0(i2) + energies(i)
-            end do
-            if (do_forces) then
-               do i = 1, n_all_sites
+            if (.not. present(acc_d)) then
+               do i = 1, n_sites
                   i2 = in_to_out_site(i)
-                  forces0(1:3, i2) = forces0(1:3, i2) + forces(1:3, i)
+                  energies0(i2) = energies0(i2) + energies(i)
                end do
+               if (do_forces) then
+                  do i = 1, n_all_sites
+                     i2 = in_to_out_site(i)
+                     forces0(1:3, i2) = forces0(1:3, i2) + forces(1:3, i)
+                  end do
+               end if
             end if
          end if
 

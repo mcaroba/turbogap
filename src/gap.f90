@@ -109,7 +109,7 @@ contains
         n_neigh, neighbors_list, xyz, do_forces, do_timing, &
         energies, forces, virial, solo_time_soap, soap_d, &
         soap_der_d, n_neigh_d,&
-        & n_pairs, xyz_dev, neighbors_list_dev)
+        & n_pairs, xyz_dev, neighbors_list_dev, acc_d, in_to_out_site)
       !   soap(1:n_soap, 1:n_sites)
 
       !use mpi
@@ -200,8 +200,14 @@ contains
 !     The batch's neighbours list already on the device (a batch built there);
 !     neighbors_list is then not read. The caller keeps and frees it.
       type(c_ptr), intent(in), optional :: neighbors_list_dev
+!     The evaluation's energy, force and virial totals on the device: the batch
+!     is added into them through in_to_out_site, and energies and forces are unset.
+      type(c_ptr), intent(in), optional :: acc_d(1:3)
+      integer, intent(in), target, optional :: in_to_out_site(:)
       type(c_ptr) :: neighbors_list_d
       type(c_ptr) :: forces_d
+      type(c_ptr) :: i2o_d
+      logical :: on_dev_acc
       real(dp), intent(inout) :: solo_time_soap
       type(c_ptr), intent(inout) :: soap_der_d
       type(c_ptr), intent(inout) :: soap_d
@@ -276,6 +282,13 @@ contains
 
       allocate (tmp_energies(1:n_sites))
       energies = 0.d0
+      on_dev_acc = present(acc_d) .and. present(in_to_out_site)
+      i2o_d = c_null_ptr
+      if (on_dev_acc) then
+         call gpu_malloc_async(i2o_d, int(max(1, size(in_to_out_site)), c_size_t)*c_int, gpu_stream)
+         if (size(in_to_out_site) > 0) call cpy_htod(c_loc(in_to_out_site), i2o_d, &
+                                                     int(size(in_to_out_site), c_size_t)*c_int, gpu_stream)
+      end if
 
       if (do_forces) then
 
@@ -321,7 +334,8 @@ contains
          if (.not. present(neighbors_list_dev)) call gpu_free_async(neighbors_list_d, gpu_stream)
 
          virial = 0.d0
-         forces = 0.d0
+!        Unset for the device totals: the caller reads neither it nor energies.
+         if (.not. on_dev_acc) forces = 0.d0
 
          n1xyz = size(xyz, 1)
          n2xyz = size(xyz, 2)
@@ -331,7 +345,11 @@ contains
          n2forces = size(forces, 2)
          size_forces = n1forces*n2forces
 
-         allocate (tmp_forces(1:n1forces, 1:n2forces))
+         if (on_dev_acc) then
+            allocate (tmp_forces(1:3, 1:1))
+         else
+            allocate (tmp_forces(1:n1forces, 1:n2forces))
+         end if
          allocate (tmp_virial(1:3, 1:3))
 
          n1virial = size(virial, 1)
@@ -365,12 +383,23 @@ contains
                                            forces_d, &
                                            n_pairs, gpu_stream)
 
-         call cpy_dtoh(forces_d, c_loc(tmp_forces), st_forces, gpu_stream)
-         call cpy_dtoh(virial_d, c_loc(tmp_virial), st_virial, gpu_stream)
+         if (on_dev_acc) then
+            call gpu_soap_accumulate(n_sites, n2forces, i2o_d, energies_d, forces_d, virial_d, acc_d(1), acc_d(2), &
+                                     acc_d(3), gpu_stream)
+         else
+            call cpy_dtoh(forces_d, c_loc(tmp_forces), st_forces, gpu_stream)
+            call cpy_dtoh(virial_d, c_loc(tmp_virial), st_virial, gpu_stream)
+         end if
 
       end if
 
-      call cpy_dtoh(energies_d, c_loc(tmp_energies), st_energies, gpu_stream)
+      if (on_dev_acc) then
+         if (.not. do_forces) call gpu_soap_accumulate(n_sites, 0, i2o_d, energies_d, c_null_ptr, c_null_ptr, &
+                                                       acc_d(1), acc_d(2), acc_d(3), gpu_stream)
+         call gpu_free_async(i2o_d, gpu_stream)
+      else
+         call cpy_dtoh(energies_d, c_loc(tmp_energies), st_energies, gpu_stream)
+      end if
 
       if (do_timing) then
          call cpu_time(time2)
@@ -394,11 +423,12 @@ contains
 
       call gpu_free_async(energies_d, gpu_stream)
 
-      energies = tmp_energies
-
-      if (do_forces) then
-         forces = tmp_forces
-         virial = tmp_virial
+      if (.not. on_dev_acc) then
+         energies = tmp_energies
+         if (do_forces) then
+            forces = tmp_forces
+            virial = tmp_virial
+         end if
       end if
 
       deallocate (kernels, kernels_copy, tmp_energies)

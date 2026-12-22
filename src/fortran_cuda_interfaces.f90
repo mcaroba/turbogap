@@ -261,6 +261,21 @@ MODULE F_B_C
          type(c_ptr) :: gpu_stream
       end subroutine
 
+      subroutine gpu_soap_accumulate(n_sites, n_all, i2o_d, energies_d, forces_d, virial_d, acc_e_d, acc_f_d, &
+                                     acc_v_d, gpu_stream) bind(C, name="gpu_soap_accumulate")
+         use iso_c_binding
+         integer(c_int), value :: n_sites
+         integer(c_int), value :: n_all
+         type(c_ptr), value :: i2o_d
+         type(c_ptr), value :: energies_d
+         type(c_ptr), value :: forces_d
+         type(c_ptr), value :: virial_d
+         type(c_ptr), value :: acc_e_d
+         type(c_ptr), value :: acc_f_d
+         type(c_ptr), value :: acc_v_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
       subroutine gpu_final_soap_forces_virial(n_sites, &
                                               Qss_d, n_soap, l_index_d, j2_index_d, &
                                               soap_der_d, &

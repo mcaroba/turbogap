@@ -153,6 +153,12 @@ contains
       real(dp) :: soap_need_gb
       integer :: tid
       logical :: overlap
+!     The SOAP energies, forces and virial summed on the device batch by batch,
+!     from the host totals on entry, and copied back once: the same additions in
+!     the same order as the host's per-batch sums.
+      type(c_ptr) :: acc_d(1:3)
+      integer(c_size_t) :: st_acc(1:3)
+      logical :: acc_on
 #endif
 
       !     Loop through soap_turbo descriptors - we always call this routine, even if we don't want to do prediction
@@ -160,6 +166,19 @@ contains
       call time_start(time%gap)
 #ifdef _GPU
       soap_batches_on_device = .true.
+      acc_on = params%do_prediction .and. size(res%energies_soap) > 0
+      if (acc_on) then
+         st_acc(1) = int(size(res%energies_soap), c_size_t)*c_double
+         st_acc(2) = 0
+         if (allocated(res%forces_soap)) st_acc(2) = int(size(res%forces_soap), c_size_t)*c_double
+         st_acc(3) = 9*c_double
+         call gpu_malloc_async(acc_d(1), st_acc(1), gpu_stream)
+         call gpu_malloc_async(acc_d(2), max(st_acc(2), int(c_double, c_size_t)), gpu_stream)
+         call gpu_malloc_async(acc_d(3), st_acc(3), gpu_stream)
+         call cpy_htod(c_loc(res%energies_soap), acc_d(1), st_acc(1), gpu_stream)
+         if (st_acc(2) > 0) call cpy_htod(c_loc(res%forces_soap), acc_d(2), st_acc(2), gpu_stream)
+         call cpy_htod(c_loc(res%virial_soap), acc_d(3), st_acc(3), gpu_stream)
+      end if
 #endif
       do i = 1, model%n_soap_turbo
          call time_start(time%soap)
@@ -400,7 +419,7 @@ contains
                   model%soap_turbo_hypers(i)%st_S_d, model%soap_turbo_hypers(i)%st_multiplicity_array_d, &
                   model%soap_turbo_hypers(i)%recompute_basis, time%local_prop, &
                   model%soap_turbo_hypers(i)%is_dipole_model, res%local_dipoles, res%energies_dipole, &
-                  species_supercell, species_multiplicity_supercell, batches(j))
+                  species_supercell, species_multiplicity_supercell, batches(j), acc_d)
 #else
                soap_contract_on = params%soap_contract
                call soap_backend_begin(model%soap_turbo_hypers(i))
@@ -597,6 +616,17 @@ contains
          call time_end(time%soap)
 
       end do
+#ifdef _GPU
+      if (acc_on) then
+         call cpy_dtoh(acc_d(1), c_loc(res%energies_soap), st_acc(1), gpu_stream)
+         if (st_acc(2) > 0) call cpy_dtoh(acc_d(2), c_loc(res%forces_soap), st_acc(2), gpu_stream)
+         call cpy_dtoh(acc_d(3), c_loc(res%virial_soap), st_acc(3), gpu_stream)
+         call gpu_stream_sync(gpu_stream)
+         call gpu_free_async(acc_d(1), gpu_stream)
+         call gpu_free_async(acc_d(2), gpu_stream)
+         call gpu_free_async(acc_d(3), gpu_stream)
+      end if
+#endif
       call time_end(time%gap)
 #ifdef _GPU
 
