@@ -55,6 +55,37 @@
 #define SCAT_CHUNK 256
 #define VIRIAL_CHUNK 256
 
+// The chunk totals summed in chunk order by nine threads, one per component,
+// from tiles of VIRIAL_FINISH_TILE chunks the block stages through shared memory,
+// the next tile loading while the current is summed. Raw: a cooperating block.
+#define VIRIAL_FINISH_TILE 112
+__global__ void __launch_bounds__(VIRIAL_FINISH_TILE * 9)
+    scatter_virial_finish(const double* partials, int n_vchunks, double* virial_d) {
+  __shared__ double tile[2][VIRIAL_FINISH_TILE * 9];
+  const int t = threadIdx.x;
+  const int n_tiles = (n_vchunks + VIRIAL_FINISH_TILE - 1) / VIRIAL_FINISH_TILE;
+  const long long n_vals = 9LL * n_vchunks;
+  double s = 0.0;
+  double next = (t < n_vals) ? partials[t] : 0.0;
+  for (int u = 0; u < n_tiles; u++) {
+    double* cur = tile[u & 1];
+    cur[t] = next;
+    __syncthreads();
+    const long long g = 9LL * VIRIAL_FINISH_TILE * (u + 1) + t;
+    if (u + 1 < n_tiles)
+      next = (g < n_vals) ? partials[g] : 0.0;
+    if (t < 9) {
+      const int nb = min(VIRIAL_FINISH_TILE, n_vchunks - u * VIRIAL_FINISH_TILE);
+      for (int b = 0; b < nb; b++)
+        s += cur[9 * b + t];
+    }
+    // The other buffer is written next, so one barrier a tile is enough:
+    // the tile after next reuses this one only past the next barrier.
+  }
+  if (t < 9)
+    virial_d[t] += s;
+}
+
 void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, const double* pair_force_d, const double* pair_xyz_d,
                              double* forces_d, double* virial_d, double virial_weight, hipStream_t* stream) {
   if (n_pairs <= 0 || n_sites <= 0)
@@ -206,15 +237,7 @@ void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, co
         },
         TPB_SCAT);
 
-    tg_parallel_for(
-        "turbogap_scatter_virial_finish", 9, stream,
-        TG_LAMBDA(const int c) {
-          double s = 0.0;
-          for (int b = 0; b < n_vchunks; b++)
-            s += partials[9 * b + c];
-          virial_d[c] += s;
-        },
-        9);
+    scatter_virial_finish<<<1, VIRIAL_FINISH_TILE * 9, 0, stream[0]>>>(partials, n_vchunks, virial_d);
 
     gpuErrchk(hipFreeAsync(partials, stream[0]));
   }
