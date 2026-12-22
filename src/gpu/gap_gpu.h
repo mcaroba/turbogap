@@ -9,6 +9,10 @@
 
 #include "gpu_common.h"
 
+// cnk_d(n, k, i_site), n fastest and the site slowest: a site's coefficients
+// are one contiguous n_max * k_max block, as H is (gpu_soap_pair_contract).
+#define CNK_AT(i, k0, n0, n_max, k_max) ((n0) + (long long) (n_max) * ((k0) + (long long) (k_max) * (i)))
+
 extern "C" {
 
 // ---- gap_predict.cu

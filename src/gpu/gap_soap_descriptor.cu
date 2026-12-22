@@ -102,9 +102,11 @@ static void cuda_get_soap_p(double* soap_d, double* sqrt_dot_p_d, double* multip
   tg_parallel_for(
       "turbogap_soap_soap_p", n_sites * n_max * (l_max + 1), stream,
       TG_LAMBDA(const int t) {
-        int i_site = t % n_sites;
-        int l = (t / n_sites) % (l_max + 1);
-        int n = t / n_sites / (l_max + 1) + 1;
+        // The site slowest: a warp's (n, l) then read one site's cnk block
+        // and write one site's row of soap_d.
+        int l = t % (l_max + 1);
+        int n = (t / (l_max + 1)) % n_max + 1;
+        int i_site = t / (l_max + 1) / n_max;
         int k_max = 1 + l_max * (l_max + 1) / 2 + l_max;
         for (int np = n; np <= n_max; np++) {
           int2 idx = index_d[l + (l_max + 1) * (np - 1 + (n - 1) * n_max)];
@@ -113,8 +115,8 @@ static void cuda_get_soap_p(double* soap_d, double* sqrt_dot_p_d, double* multip
           double my_soap = 0.0;
           for (int m = 0; m <= l; m++) {
             int k = 1 + l * (l + 1) / 2 + m;
-            hipDoubleComplex tmp_1_cnk_d = cnk_d[i_site + n_sites * ((k - 1) + (n - 1) * k_max)];
-            hipDoubleComplex tmp_2_cnk_d = cnk_d[i_site + n_sites * ((k - 1) + (np - 1) * k_max)];
+            hipDoubleComplex tmp_1_cnk_d = cnk_d[CNK_AT(i_site, k - 1, n - 1, n_max, k_max)];
+            hipDoubleComplex tmp_2_cnk_d = cnk_d[CNK_AT(i_site, k - 1, np - 1, n_max, k_max)];
             my_soap += multiplicity_array_d[idx.y + m] * (tmp_1_cnk_d.x * tmp_2_cnk_d.x + tmp_1_cnk_d.y * tmp_2_cnk_d.y);
           }
           soap_d[idx.x + i_site * n_soap] = my_soap;
@@ -234,7 +236,7 @@ static void cuda_get_soap_der_one(double* multiplicity_array_d, double* trans_so
             hipDoubleComplex ang_rad = angular_exp_coeff_rad_der_d[k2 + n_atom_pairs * (k - 1)];
             hipDoubleComplex ang_azi = angular_exp_coeff_azi_der_d[k2 + n_atom_pairs * (k - 1)];
             hipDoubleComplex ang_pol = angular_exp_coeff_pol_der_d[k2 + n_atom_pairs * (k - 1)];
-            hipDoubleComplex tmp_1_cnk_d = cnk_d[i_site + n_sites * (k - 1 + (n - 1) * k_max)];
+            hipDoubleComplex tmp_1_cnk_d = cnk_d[CNK_AT(i_site, k - 1, n - 1, n_max, k_max)];
             hipDoubleComplex tmp_1_cnk_rad_d = in_cut ? cnk_rad_der_of(ang, ang_rad, rad_n, rad_der_n, Pi) : zero;
             hipDoubleComplex tmp_1_cnk_azi_d = in_cut ? cnk_ang_der_of(ang_azi, rad_n, Pi) : zero;
             hipDoubleComplex tmp_1_cnk_pol_d = in_cut ? cnk_ang_der_of(ang_pol, rad_n, Pi) : zero;
@@ -244,7 +246,7 @@ static void cuda_get_soap_der_one(double* multiplicity_array_d, double* trans_so
                 continue;
               int np = np0 + b;
               double mult = multiplicity_array_d[idx[b].y + m];
-              hipDoubleComplex tmp_2_cnk_d = cnk_d[i_site + n_sites * (k - 1 + (np - 1) * k_max)];
+              hipDoubleComplex tmp_2_cnk_d = cnk_d[CNK_AT(i_site, k - 1, np - 1, n_max, k_max)];
               hipDoubleComplex tmp_2_cnk_rad_d = in_cut ? cnk_rad_der_of(ang, ang_rad, rad_np[b], rad_der_np[b], Pi) : zero;
               hipDoubleComplex tmp_2_cnk_azi_d = in_cut ? cnk_ang_der_of(ang_azi, rad_np[b], Pi) : zero;
               hipDoubleComplex tmp_2_cnk_pol_d = in_cut ? cnk_ang_der_of(ang_pol, rad_np[b], Pi) : zero;
@@ -671,6 +673,13 @@ struct contract_args {
   const int* k2_start;
   const int* n_neigh;
   int n_sites;
+  // For contract_site_nf, which forms the site's H itself: dE/dp (site-major),
+  // the expansion coefficients, the component index and the multiplicities.
+  const double* Gp;
+  const hipDoubleComplex* cnk;
+  const int2* index;
+  const double* mult;
+  int n_soap;
 };
 
 // ang, rl: the pair's A(k) at ang[ld * k] and record at rl[ld * x], from the
@@ -984,6 +993,245 @@ template <int LM, bool AXIS> __global__ void __launch_bounds__(CS_TPB) contract_
 }
 #endif
 
+#ifndef _KOKKOS
+// The contraction with the sum over n first. The forms are linear in H, so a
+// pair forms T(k) = sum_n rad(n) H(n, k) and U(k) = sum_n rad_der(n) H(n, k)
+// once and runs the forms of contract_derived and contract_axis on them, one
+// thread a pair, one block a site with its H shared. n inside k: the results
+// differ from those kernels' by rounding. Only the n loop unrolls, which keeps
+// rad and rad_der in registers; CN_TPB is about a site's pairs within the cutoff.
+#define CN_TPB 64
+struct nf_sums {
+  double f_rad, f_azi, f_pol;
+};
+
+template <int LM, int NM>
+TG_INLINE_FUNCTION void nf_tu(const contract_args& c, const double* r, const double* rd, const hipDoubleComplex* hk, double& tx,
+                              double& ty, double& ux, double& uy) {
+  const int n_max = NM > 0 ? NM : c.n_max;
+  tx = 0.0;
+  ty = 0.0;
+  ux = 0.0;
+  uy = 0.0;
+#pragma unroll
+  for (int n = 0; n < n_max; n++) {
+    const hipDoubleComplex h = hk[n];
+    tx += r[n] * h.x;
+    ty += r[n] * h.y;
+    ux += rd[n] * h.x;
+    uy += rd[n] * h.y;
+  }
+}
+
+template <int LM, int NM> TG_INLINE_FUNCTION nf_sums nf_derived(const contract_args& c, int k2, const hipDoubleComplex* sh) {
+  const int l_max = LM >= 0 ? LM : c.l_max;
+  const int n_max = NM > 0 ? NM : c.n_max;
+  const long long ld = c.n_pairs;
+  const hipDoubleComplex* ang = c.ang + k2;
+  const double* rl = c.rl + k2;
+  const double* be = c.tab + c.k_max;
+  const double* gt = c.tab + 4 * c.k_max;
+  const double* rp = c.rad + (long long) k2 * n_max;
+  const double* rdp = c.rad_der + (long long) k2 * n_max;
+  const double cph = rl[ld * (2 * l_max + 2)];
+  const double sph = rl[ld * (2 * l_max + 3)];
+  const double inv_s = rl[ld * (2 * l_max + 4)];
+  const double x = rl[ld * (2 * l_max + 5)];
+  double s_u = 0.0, s_c = 0.0;
+  double q0x = 0.0, q0y = 0.0;
+  double pa = 0.0, pp = 0.0;
+  for (int l = 0; l <= l_max; l++) {
+    const int k0 = l * (l + 1) / 2;
+    double tx, ty, ux, uy;
+    nf_tu<LM, NM>(c, rp, rdp, sh + n_max * k0, tx, ty, ux, uy);
+    hipDoubleComplex a = ang[ld * k0];
+    double p = a.x * tx + a.y * ty;
+    s_u += a.x * ux + a.y * uy;
+    if (l > 0) {
+      const hipDoubleComplex z = ang[ld * (k0 + 1)];
+      q0x += be[k0] * (z.x * tx + z.y * ty);
+      q0y += be[k0] * (z.y * tx - z.x * ty);
+    }
+    double p1 = 0.0, p4 = 0.0;
+    for (int m = 1; m <= l; m++) {
+      const int k = k0 + m;
+      nf_tu<LM, NM>(c, rp, rdp, sh + n_max * k, tx, ty, ux, uy);
+      a = ang[ld * k];
+      p1 += a.x * tx + a.y * ty;
+      s_u += a.x * ux + a.y * uy;
+      pa += m * (a.y * tx - a.x * ty);
+      if (m < l) {
+        const hipDoubleComplex a1 = ang[ld * (k - l)];
+        p4 += gt[k] * (a1.x * tx + a1.y * ty);
+      }
+    }
+    p += p1;
+    s_c += rl[ld * l] * p;
+    pp += rl[ld * (l_max + 1 + l)] * p4 - l * x * p1;
+  }
+  nf_sums o;
+  o.f_rad = s_u + s_c;
+  o.f_azi = pa * inv_s;
+  o.f_pol = pp * inv_s + (cph * q0x - sph * q0y);
+  return o;
+}
+
+template <int LM, int NM> TG_INLINE_FUNCTION nf_sums nf_axis(const contract_args& c, int k2, const hipDoubleComplex* sh) {
+  const int l_max = LM >= 0 ? LM : c.l_max;
+  const int n_max = NM > 0 ? NM : c.n_max;
+  const long long ld = c.n_pairs;
+  const hipDoubleComplex* ang = c.ang + k2;
+  const double* rl = c.rl + k2;
+  const double* al = c.tab;
+  const double* be = c.tab + c.k_max;
+  const double* ga = c.tab + 2 * c.k_max;
+  const double* de = c.tab + 3 * c.k_max;
+  const double* rp = c.rad + (long long) k2 * n_max;
+  const double* rdp = c.rad_der + (long long) k2 * n_max;
+  const double cph = rl[ld * (2 * l_max + 2)];
+  const double sph = rl[ld * (2 * l_max + 3)];
+  double s_u = 0.0, s_c = 0.0;
+  double p1x = 0.0, p1y = 0.0, p2x = 0.0, p2y = 0.0;
+  double a1x = 0.0, a1y = 0.0, a2x = 0.0, a2y = 0.0;
+  for (int l = 0; l <= l_max; l++) {
+    const int k0 = l * (l + 1) / 2;
+    double p = 0.0;
+    double u1x = 0.0, u1y = 0.0, u2x = 0.0, u2y = 0.0;
+    for (int m = 0; m <= l; m++) {
+      const int k = k0 + m;
+      double tx, ty, ux, uy;
+      nf_tu<LM, NM>(c, rp, rdp, sh + n_max * k, tx, ty, ux, uy);
+      const hipDoubleComplex a = ang[ld * k];
+      p += a.x * tx + a.y * ty;
+      s_u += a.x * ux + a.y * uy;
+      if (m > 0) {
+        hipDoubleComplex z = ang[ld * (k - 1)];
+        p1x += al[k] * (z.x * tx + z.y * ty);
+        p1y += al[k] * (z.y * tx - z.x * ty);
+        z = ang[ld * (k - l - 1)];
+        u2x += de[k] * (z.x * tx + z.y * ty);
+        u2y += de[k] * (z.y * tx - z.x * ty);
+        if (m + 1 <= l - 1) {
+          z = ang[ld * (k - l + 1)];
+          u1x += ga[k] * (z.x * tx + z.y * ty);
+          u1y += ga[k] * (z.y * tx - z.x * ty);
+        }
+      }
+      if (m < l) {
+        const hipDoubleComplex z = ang[ld * (k + 1)];
+        p2x += be[k] * (z.x * tx + z.y * ty);
+        p2y += be[k] * (z.y * tx - z.x * ty);
+      }
+    }
+    s_c += rl[ld * l] * p;
+    const double rho = rl[ld * (l_max + 1 + l)];
+    a1x += rho * u1x;
+    a1y += rho * u1y;
+    a2x += rho * u2x;
+    a2y += rho * u2y;
+  }
+  nf_sums o;
+  o.f_rad = s_u + s_c;
+  o.f_azi = (-sph * a1x - cph * a1y) + (sph * a2x - cph * a2y);
+  o.f_pol = (cph * p1x + sph * p1y) + (cph * p2x - sph * p2y);
+  return o;
+}
+
+// The Cartesian conversion of contract_finish, for a pair's complete sums.
+TG_INLINE_FUNCTION void nf_write(const contract_args& c, int k2, nf_sums o) {
+  const double Pi = 4.0 * acos(-1.0);
+  const double f_rad = o.f_rad * Pi;
+  const double f_azi = o.f_azi * Pi;
+  const double f_pol = o.f_pol * Pi;
+  const long long np = c.n_pairs;
+  const double cos_t = c.trig[k2];
+  const double sin_t = c.trig[k2 + np];
+  const double cos_f = c.trig[k2 + 2 * np];
+  const double sin_f = c.trig[k2 + 3 * np];
+  const double rj = c.rjs[k2];
+  const double sign = c.sign;
+  c.pair[3LL * k2] = sign * (sin_t * cos_f * f_rad - cos_t * cos_f / rj * f_pol - sin_f / rj * f_azi);
+  c.pair[3LL * k2 + 1] = sign * (sin_t * sin_f * f_rad - cos_t * sin_f / rj * f_pol + cos_f / rj * f_azi);
+  c.pair[3LL * k2 + 2] = sign * (cos_t * f_rad + sin_t / rj * f_pol);
+}
+
+// A block lists its site's derived-form pairs from the front of list and the
+// near-axis ones from the end, so a warp runs one form; pairs out of rcut are zero.
+template <int LM, int NM> __global__ void __launch_bounds__(CN_TPB) contract_site_nf(contract_args c) {
+  extern __shared__ hipDoubleComplex cn_shared[];
+  __shared__ int n_der, n_axis;
+  __shared__ int list[CN_TPB];
+  const int n_max = NM > 0 ? NM : c.n_max;
+  const int l_max = LM >= 0 ? LM : c.l_max;
+  const int k_max = c.k_max;
+  const long long ld = c.n_pairs;
+  const int i = blockIdx.x;
+  hipDoubleComplex* sh = cn_shared;
+  const int first = c.k2_start[i], nn = c.n_neigh[i];
+  // H(n, k) of the site, the sums of turbogap_soap_contract_h in its order.
+  for (int x = threadIdx.x; x < n_max * k_max; x += CN_TPB) {
+    const int n = x % n_max + 1, k0 = x / n_max;
+    int l = 0;
+    while ((l + 1) * (l + 2) / 2 <= k0)
+      l++;
+    const int m = k0 - l * (l + 1) / 2;
+    hipDoubleComplex h = make_hipDoubleComplex(0.0, 0.0);
+    for (int np = 1; np <= n_max; np++) {
+      const int lo = n < np ? n : np;
+      const int hi = n < np ? np : n;
+      const int2 idx = c.index[l + (l_max + 1) * (hi - 1 + (lo - 1) * n_max)];
+      if (idx.x < 0)
+        continue;
+      double wt = c.Gp[idx.x + (long long) c.n_soap * i] * c.mult[idx.y + m];
+      if (n == np)
+        wt *= 2.0;
+      const hipDoubleComplex cc = c.cnk[CNK_AT(i, k0, np - 1, n_max, k_max)];
+      h.x += wt * cc.x;
+      h.y += wt * cc.y;
+    }
+    sh[x] = h;
+  }
+  for (int w = 0; w < nn; w += CN_TPB) {
+    if (threadIdx.x == 0) {
+      n_der = 0;
+      n_axis = 0;
+    }
+    __syncthreads();
+    const int kk = w + threadIdx.x;
+    if (kk < nn) {
+      const int k2 = first + kk;
+      if (c.rjs[k2] < c.rcut_max) {
+        const double inv_s = c.rl[k2 + ld * (2 * l_max + 4)];
+        const double x = c.rl[k2 + ld * (2 * l_max + 5)];
+        if (inv_s == 0.0 && x * x > 0.9)
+          list[CN_TPB - 1 - atomicAdd(&n_axis, 1)] = k2;
+        else
+          list[atomicAdd(&n_der, 1)] = k2;
+      } else {
+        nf_sums o = {0.0, 0.0, 0.0};
+        nf_write(c, k2, o);
+      }
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < n_der) {
+      const int k2 = list[threadIdx.x];
+      nf_write(c, k2, nf_derived<LM, NM>(c, k2, sh));
+    }
+    if ((int) threadIdx.x < n_axis) {
+      const int k2 = list[CN_TPB - 1 - threadIdx.x];
+      nf_write(c, k2, nf_axis<LM, NM>(c, k2, sh));
+    }
+    __syncthreads();
+  }
+}
+
+template <int LM, int NM> static void contract_pairs_nf(const contract_args& c, hipStream_t* stream) {
+  const size_t shared = sizeof(hipDoubleComplex) * (size_t) c.n_max * c.k_max;
+  // Raw: a cooperating block over shared memory.
+  contract_site_nf<LM, NM><<<c.n_sites, CN_TPB, shared, stream[0]>>>(c);
+}
+#endif
+
 // order[0, counts[0]) take 1/s, its last counts[1] the axis form. fused: the
 // pairs are finished here (contract_finish) and part is not used.
 template <int LM> static void contract_pairs(const contract_args& c, bool fused, hipStream_t* stream) {
@@ -1091,40 +1339,47 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
   // Through p(n, np, l) = sum_m mult cnk(n).cnk(np): the diagonal is the
   // product of one coefficient with itself, so it carries twice. n fastest, so
   // that neighbouring threads write neighbouring H and share cnk and Gp.
-  hipDoubleComplex* H_d;
-  hipMallocAsync((void**) &H_d, sizeof(hipDoubleComplex) * n_sites * k_max * n_max, stream[0]);
+#ifndef _KOKKOS
+  const bool use_nf = e.rl_d && e.k2_start_d && n_sites > 0 && sizeof(hipDoubleComplex) * (size_t) n_max * k_max <= 40000;
+#else
+  const bool use_nf = false;
+#endif
+  hipDoubleComplex* H_d = nullptr;
+  if (!use_nf)
+    hipMallocAsync((void**) &H_d, sizeof(hipDoubleComplex) * n_sites * k_max * n_max, stream[0]);
   // One thread per (site, k, n), each H(n, k) summed over np in the same order,
   // for k_max / (l_max + 1) times the threads to hide the index -> Gp loads.
-  tg_parallel_for_long(
-      "turbogap_soap_contract_h", (long long) n_sites * n_max * k_max, stream,
-      TG_LAMBDA(const long long t) {
-        int n = (int) (t % n_max) + 1;
-        int k0 = (int) ((t / n_max) % k_max);
-        int i = (int) (t / n_max / k_max);
-        int l = 0;
-        while ((l + 1) * (l + 2) / 2 <= k0)
-          l++;
-        {
-          int m = k0 - l * (l + 1) / 2;
-          int k = k0 + 1;
-          hipDoubleComplex h = make_hipDoubleComplex(0.0, 0.0);
-          for (int np = 1; np <= n_max; np++) {
-            int lo = n < np ? n : np;
-            int hi = n < np ? np : n;
-            int2 idx = e.index_d[l + (l_max + 1) * (hi - 1 + (lo - 1) * n_max)];
-            if (idx.x < 0)
-              continue;
-            double w = Gp_d[idx.x + (long long) n_soap * i] * e.multiplicity_d[idx.y + m];
-            if (n == np)
-              w *= 2.0;
-            hipDoubleComplex c = e.cnk_d[i + n_sites * (k - 1 + (np - 1) * k_max)];
-            h.x += w * c.x;
-            h.y += w * c.y;
+  if (!use_nf)
+    tg_parallel_for_long(
+        "turbogap_soap_contract_h", (long long) n_sites * n_max * k_max, stream,
+        TG_LAMBDA(const long long t) {
+          int n = (int) (t % n_max) + 1;
+          int k0 = (int) ((t / n_max) % k_max);
+          int i = (int) (t / n_max / k_max);
+          int l = 0;
+          while ((l + 1) * (l + 2) / 2 <= k0)
+            l++;
+          {
+            int m = k0 - l * (l + 1) / 2;
+            int k = k0 + 1;
+            hipDoubleComplex h = make_hipDoubleComplex(0.0, 0.0);
+            for (int np = 1; np <= n_max; np++) {
+              int lo = n < np ? n : np;
+              int hi = n < np ? np : n;
+              int2 idx = e.index_d[l + (l_max + 1) * (hi - 1 + (lo - 1) * n_max)];
+              if (idx.x < 0)
+                continue;
+              double w = Gp_d[idx.x + (long long) n_soap * i] * e.multiplicity_d[idx.y + m];
+              if (n == np)
+                w *= 2.0;
+              hipDoubleComplex c = e.cnk_d[CNK_AT(i, k - 1, np - 1, n_max, k_max)];
+              h.x += w * c.x;
+              h.y += w * c.y;
+            }
+            H_d[n - 1 + n_max * (k - 1 + (long long) k_max * i)] = h;
           }
-          H_d[n - 1 + n_max * (k - 1 + (long long) k_max * i)] = h;
-        }
-      },
-      tpb);
+        },
+        tpb);
 
   // Each pair's coefficient derivatives against H, one thread per (pair, n)
   // with n fastest so that rad and H are read contiguously across a warp; then
@@ -1137,7 +1392,10 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
   const bool fused = false;
 #endif
   double* part_d = nullptr;
-  if (!fused)
+  bool finished = fused;
+  if (use_nf)
+    finished = true;
+  if (!finished)
     hipMallocAsync((void**) &part_d, sizeof(double) * 3 * n_pairs * n_max, stream[0]);
   // With rl_d, A's derivatives are formed from A; otherwise they are read.
   if (e.rl_d) {
@@ -1146,19 +1404,33 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
     c.k2_start = e.k2_start_d;
     c.n_neigh = e.n_neigh_d;
     c.n_sites = n_sites;
-    switch (l_max) {
-    case 6:
-      contract_pairs<6>(c, fused, stream);
-      break;
-    case 8:
-      contract_pairs<8>(c, fused, stream);
-      break;
-    case 10:
-      contract_pairs<10>(c, fused, stream);
-      break;
-    default:
-      contract_pairs<-1>(c, fused, stream);
-    }
+    c.Gp = Gp_d;
+    c.cnk = e.cnk_d;
+    c.index = e.index_d;
+    c.mult = e.multiplicity_d;
+    c.n_soap = n_soap;
+#ifndef _KOKKOS
+    if (use_nf && l_max == 8 && n_max == 16)
+      contract_pairs_nf<8, 16>(c, stream);
+    else if (use_nf && l_max == 8 && n_max == 8)
+      contract_pairs_nf<8, 8>(c, stream);
+    else if (use_nf)
+      contract_pairs_nf<-1, -1>(c, stream);
+    else
+#endif
+      switch (l_max) {
+      case 6:
+        contract_pairs<6>(c, fused, stream);
+        break;
+      case 8:
+        contract_pairs<8>(c, fused, stream);
+        break;
+      case 10:
+        contract_pairs<10>(c, fused, stream);
+        break;
+      default:
+        contract_pairs<-1>(c, fused, stream);
+      }
   } else {
     tg_parallel_for_long(
         "turbogap_soap_contract_pair_n", (long long) n_pairs * n_max, stream,
@@ -1187,7 +1459,7 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
         },
         tpb);
   }
-  if (!fused)
+  if (!finished)
     tg_parallel_for(
         "turbogap_soap_contract_pair", n_pairs, stream,
         TG_LAMBDA(const int k2) {
@@ -1261,7 +1533,8 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
       tpb);
 
   hipFreeAsync(Gp_d, stream[0]);
-  hipFreeAsync(H_d, stream[0]);
+  if (H_d)
+    hipFreeAsync(H_d, stream[0]);
 }
 // Two earlier versions of the derivative kernel (cuda_get_derivatives and
 // cuda_get_derivatives_new) used to live here, inside a block comment and
