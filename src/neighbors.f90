@@ -366,7 +366,14 @@ contains
       integer :: my
       integer :: mz
       integer :: i_shift(1:3)
+      integer :: m
       logical :: is_box_square
+!     Orthorhombic minimum image inline, with these cell lengths.
+      logical :: inline_box
+      real(dp) :: box_l(1:3)
+      real(dp) :: t
+!     A candidate rejected on one axis.
+      logical :: far
       logical :: is_box_small
       logical, save :: print_cutoff_warning = .true.
       logical, save :: print_shape_warning = .true.
@@ -464,6 +471,9 @@ contains
 !   Tolerance in Angstrom for the ratio of positions to lattice vector. We add this because otherwise
 !   atoms right at the periodic boundary can become problematic
       tol = 1.d-10
+!   Inline orthorhombic minimum image, in the search and the geometry loop.
+      inline_box = is_box_square .and. a_box(1) > 0.d0 .and. b_box(2) > 0.d0 .and. c_box(3) > 0.d0
+      box_l = (/a_box(1), b_box(2), c_box(3)/)
       if (is_box_square .and. (.not. is_box_small) .and. rebuild_neighbors_list) then
          mx = int(a_box(1)/rcut_max)
          my = int(b_box(2)/rcut_max)
@@ -492,7 +502,7 @@ contains
          do
             allocate (scratch(1:cap, i_lo:i_hi))
             !$omp parallel do default(shared) schedule(dynamic, 32) &
-            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift)
+            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far)
             do i = 1, n_sites
                if (.not. do_list(i)) cycle
 !              We always count atom i as its own neighbor. This is useful when building the derivatives
@@ -522,8 +532,35 @@ contains
                         k = head(j)
                         do while (k /= 0)
                            if (k /= i) then
-                              call get_distance(positions(1:3, i), positions(1:3, k), a_box(1:3), b_box(1:3), &
-                                                c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+!                             The geometry loop's minimum image, a candidate dropped
+!                             once one axis has |t| >= rcut_max: sqrt(fl(t**2)) = |t|,
+!                             so the full d would fail too.
+                              if (inline_box) then
+                                 far = .false.
+                                 d = 0.d0
+                                 do m = 1, 3
+                                    t = positions(m, k) - positions(m, i)
+                                    if (dabs(t) < box_l(m)) then
+                                       if (t <= 0.d0) t = t + box_l(m)
+                                    else
+                                       t = modulo(t, box_l(m))
+                                    end if
+                                    if (t > box_l(m)/2.d0) t = t - box_l(m)
+                                    if (dabs(t) >= rcut_max) then
+                                       far = .true.
+                                       exit
+                                    end if
+                                    d = d + t**2
+                                 end do
+                                 if (far) then
+                                    d = rcut_max
+                                 else
+                                    d = dsqrt(d)
+                                 end if
+                              else
+                                 call get_distance(positions(1:3, i), positions(1:3, k), a_box(1:3), b_box(1:3), &
+                                                   c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                              end if
                               if (d < rcut_max) then
                                  nn = nn + 1
                                  if (nn <= cap) scratch(nn, i) = k
@@ -699,8 +736,11 @@ contains
 !   was rebuilt -- which is why this and not the build is the loop that matters
 !   once the Verlet skin is doing its job. Each k2 is written exactly once, so
 !   with the offsets in hand there is nothing shared between sites.
+!   Orthorhombic cells take get_distance's minimum image inline, the same
+!   operations in the same order (its cell tests passed in is_box_square).
+!   neighbor_species is written on a rebuild only: it is unchanged between them.
       !$omp parallel do default(shared) schedule(static) &
-      !$omp private(i, j, k, k2, dist, d, i_shift)
+      !$omp private(i, j, k, k2, dist, d, i_shift, m, t)
       do i = 1, n_sites
          if (do_list(i)) then
             k2 = k2_start(i) - 1
@@ -712,10 +752,26 @@ contains
                   xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
                   thetas(k2) = 0.d0
                   phis(k2) = 0.d0
-                  neighbor_species(k2) = species_supercell(i)
+                  if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(i)
                else
-                  call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
-                                    c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                  if (inline_box) then
+                     d = 0.d0
+                     do m = 1, 3
+                        t = positions(m, j) - positions(m, i)
+                        if (dabs(t) < box_l(m)) then
+                           if (t <= 0.d0) t = t + box_l(m)
+                        else
+                           t = modulo(t, box_l(m))
+                        end if
+                        if (t > box_l(m)/2.d0) t = t - box_l(m)
+                        dist(m) = t
+                        d = d + t**2
+                     end do
+                     d = dsqrt(d)
+                  else
+                     call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
+                                       c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                  end if
                   rjs(k2) = d
                   xyz(1:3, k2) = dist
                   if (d > rcut_theta) then
@@ -733,7 +789,7 @@ contains
                      thetas(k2) = dacos(dist(3)/d)
                      phis(k2) = datan2(dist(2), dist(1))
                   end if
-                  neighbor_species(k2) = species_supercell(j)
+                  if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(j)
                end if
             end do
          end if
