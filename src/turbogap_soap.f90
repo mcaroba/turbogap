@@ -51,7 +51,8 @@ module turbogap_soap
    use iso_c_binding
    use F_B_C, only: gpu_malloc_async, cpy_htod, gpu_free_async, cpy_dtoh, gpu_stream_sync, gpu_soap_batch_build, &
                     gpu_soap_batch_take
-   use neighbors, only: get_number_of_atom_pairs_batches, geometry_generation, geometry_check_due, geometry_host_valid
+   use neighbors, only: get_number_of_atom_pairs_batches, geometry_generation, geometry_check_due, geometry_host_valid, &
+                        geometry_device_only
    use gpu_context, only: gpu_stream
    use soap_turbo_desc, only: get_species_supercell, soap_dumps_on
    use gap_interface, only: soap_batch_t, prepare_gap_soap_batch
@@ -69,6 +70,19 @@ module turbogap_soap
 !  Every descriptor of the last compute_soap ran on device batches.
    logical, public, save :: soap_batches_on_device = .false.
    integer, allocatable, save :: batch_checked(:)
+!  Each descriptor's batch split and supercell species, kept per list on the
+!  device-only path, where they depend only on n_neigh and the species.
+   type :: split_cache_t
+      integer :: generation = -1
+      integer, allocatable :: i_beg(:)
+      integer, allocatable :: i_end(:)
+      integer, allocatable :: j_beg(:)
+      integer, allocatable :: j_end(:)
+      real(dp) :: need_gb = 0.d0
+      integer, allocatable :: species_supercell(:, :)
+      integer, allocatable :: species_multiplicity_supercell(:)
+   end type split_cache_t
+   type(split_cache_t), allocatable, target, save :: split_cache(:)
 #endif
 
    private
@@ -159,6 +173,9 @@ contains
       type(c_ptr) :: acc_d(1:3)
       integer(c_size_t) :: st_acc(1:3)
       logical :: acc_on
+      logical :: use_cache
+      logical :: cached
+      type(split_cache_t), pointer :: sc
 #endif
 
       !     Loop through soap_turbo descriptors - we always call this routine, even if we don't want to do prediction
@@ -188,6 +205,13 @@ contains
          !       TurboGAP does not check how much memory is available, it just relies on heuristics and a user provided
          !       max_Gbytes_per_process (default = 1.d0)
 #ifdef _GPU
+!        On the device only where nothing per pair is read on the host after
+!        (no debug dumps, local-property gradients, dipoles or derivatives).
+!        Decided before the split: device batches are cut larger.
+         call gap_backend_pair_data(dl_ready, dl_n_neigh_d, dl_nl_d, dl_rjs_d, dl_xyz_d)
+         use_dev = device_batches_ok .and. .not. soap_dumps_on() .and. dl_ready .and. params%all_atoms .and. &
+                   params%do_prediction .and. .not. params%write_derivatives .and. &
+                   .not. model%soap_turbo_hypers(i)%is_dipole_model .and. .not. lp_gradients(model%soap_turbo_hypers(i))
          if (params%n_batches > 0) then
             call get_number_of_atom_pairs_batches(params%n_batches, nl%n_neigh(dom%i_beg:dom%i_end), &
                                                   nl%rjs(dom%j_beg:j_end), model%soap_turbo_hypers(i)%rcut_max, &
@@ -198,27 +222,49 @@ contains
                                                   params%max_Gbytes_per_process, i_beg_list, &
                                                   i_end_list, j_beg_list, j_end_list)
          else
-!           Only central sites reach the device; contract is get_gap_soap's test.
-            if (allocated(soap_central)) deallocate (soap_central)
-            allocate (soap_central(1:dom%i_end - dom%i_beg + 1))
-            if (model%soap_turbo_hypers(i)%central_species == 0 .or. .not. params%all_atoms) then
-               soap_central = .true.
+!           The split is kept per list on the device-only path.
+            if (.not. allocated(split_cache)) allocate (split_cache(1:model%n_soap_turbo))
+            sc => split_cache(i)
+            use_cache = geometry_device_only .and. .not. geometry_host_valid
+            if (use_cache .and. sc%generation == geometry_generation) then
+               i_beg_list = sc%i_beg
+               i_end_list = sc%i_end
+               j_beg_list = sc%j_beg
+               j_end_list = sc%j_end
+               soap_need_gb = sc%need_gb
             else
-               soap_central = state%xyz_species(dom%i_beg:dom%i_end) == &
-                  model%soap_turbo_hypers(i)%species_types(model%soap_turbo_hypers(i)%central_species)
+!              Only central sites reach the device; contract is get_gap_soap's test.
+               if (allocated(soap_central)) deallocate (soap_central)
+               allocate (soap_central(1:dom%i_end - dom%i_beg + 1))
+               if (model%soap_turbo_hypers(i)%central_species == 0 .or. .not. params%all_atoms) then
+                  soap_central = .true.
+               else
+                  soap_central = state%xyz_species(dom%i_beg:dom%i_end) == &
+                     model%soap_turbo_hypers(i)%species_types(model%soap_turbo_hypers(i)%central_species)
+               end if
+               call get_number_of_atom_pairs(nl%n_neigh(dom%i_beg:dom%i_end), nl%rjs(dom%j_beg:j_end), &
+                                             model%soap_turbo_hypers(i)%rcut_max, &
+                                             model%soap_turbo_hypers(i)%l_max, &
+                                             model%soap_turbo_hypers(i)%n_max, &
+                                             model%soap_turbo_hypers(i)%dim, &
+                                             model%soap_turbo_hypers(i)%n_species, &
+                                             params%max_Gbytes_per_process, i_beg_list, &
+                                             i_end_list, j_beg_list, j_end_list, central=soap_central, &
+                                             contract=params%do_derivatives .and. .not. params%write_derivatives &
+                                             .and. .not. model%soap_turbo_hypers(i)%is_dipole_model, &
+                                             n_sparse=model%soap_turbo_hypers(i)%n_sparse, estimated_gb=soap_need_gb, &
+                                             count_all=.not. geometry_host_valid, device_built=use_dev)
+               sc%generation = -1
+               if (use_cache) then
+                  sc%i_beg = i_beg_list
+                  sc%i_end = i_end_list
+                  sc%j_beg = j_beg_list
+                  sc%j_end = j_end_list
+                  sc%need_gb = soap_need_gb
+                  sc%generation = geometry_generation
+                  if (allocated(sc%species_supercell)) deallocate (sc%species_supercell)
+               end if
             end if
-            call get_number_of_atom_pairs(nl%n_neigh(dom%i_beg:dom%i_end), nl%rjs(dom%j_beg:j_end), &
-                                          model%soap_turbo_hypers(i)%rcut_max, &
-                                          model%soap_turbo_hypers(i)%l_max, &
-                                          model%soap_turbo_hypers(i)%n_max, &
-                                          model%soap_turbo_hypers(i)%dim, &
-                                          model%soap_turbo_hypers(i)%n_species, &
-                                          params%max_Gbytes_per_process, i_beg_list, &
-                                          i_end_list, j_beg_list, j_end_list, central=soap_central, &
-                                          contract=params%do_derivatives .and. .not. params%write_derivatives &
-                                          .and. .not. model%soap_turbo_hypers(i)%is_dipole_model, &
-                                          n_sparse=model%soap_turbo_hypers(i)%n_sparse, estimated_gb=soap_need_gb, &
-                                          count_all=.not. geometry_host_valid)
             if (comm%rank == 0 .and. i > n_split_reported) then
                write (*, '(A,I0,A,F8.3,A,I0,A,I0,A,I0,A)') ' <<<< GPU MEM >>>> soap_turbo descriptor ', i, &
                   ': ~', soap_need_gb, ' GB on the device -> ', size(i_beg_list), ' batch(es) on rank 0 (n_soap ', &
@@ -297,19 +343,29 @@ contains
 #ifdef _GPU
 !        Every batch looks its neighbours' species up in this; built per batch,
 !        it cost more host time than the batch's own bookkeeping.
-         call get_species_supercell(model%soap_turbo_hypers(i)%species_types, state%xyz_species_supercell, &
-                                    model%soap_turbo_hypers(i)%n_species, species_supercell, &
-                                    species_multiplicity_supercell)
-!        On the device only where nothing per pair is read on the host after
-!        (no debug dumps, local-property gradients, dipoles or derivatives).
+         sc => null()
+         if (allocated(split_cache)) then
+            if (split_cache(i)%generation == geometry_generation .and. geometry_device_only .and. &
+                .not. geometry_host_valid) sc => split_cache(i)
+         end if
+         cached = .false.
+         if (associated(sc)) cached = allocated(sc%species_supercell)
+         if (cached) then
+            species_supercell = sc%species_supercell
+            species_multiplicity_supercell = sc%species_multiplicity_supercell
+         else
+            call get_species_supercell(model%soap_turbo_hypers(i)%species_types, state%xyz_species_supercell, &
+                                       model%soap_turbo_hypers(i)%n_species, species_supercell, &
+                                       species_multiplicity_supercell)
+            if (associated(sc)) then
+               sc%species_supercell = species_supercell
+               sc%species_multiplicity_supercell = species_multiplicity_supercell
+            end if
+         end if
          if (.not. allocated(batch_checked)) then
             allocate (batch_checked(1:model%n_soap_turbo))
             batch_checked = -1
          end if
-         call gap_backend_pair_data(dl_ready, dl_n_neigh_d, dl_nl_d, dl_rjs_d, dl_xyz_d)
-    use_dev = device_batches_ok .and. .not. soap_dumps_on() .and. dl_ready .and. params%all_atoms .and. params%do_prediction .and. &
-                   .not. params%write_derivatives .and. .not. model%soap_turbo_hypers(i)%is_dipole_model .and. &
-                   .not. lp_gradients(model%soap_turbo_hypers(i))
          if (use_dev) then
             call gpu_malloc_async(sp_sc_d, int(size(species_supercell), c_size_t)*c_int, gpu_stream)
             call cpy_htod(c_loc(species_supercell), sp_sc_d, int(size(species_supercell), c_size_t)*c_int, gpu_stream)

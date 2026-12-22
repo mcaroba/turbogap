@@ -48,6 +48,9 @@ module neighbors
 !  Most central sites in one GPU SOAP batch: the device waits for the first
 !  batch's host preparation, so smaller ones start it sooner.
    integer, parameter :: SOAP_BATCH_SITES = 8192
+!  The same for batches built on the device: nothing to overlap, and each costs
+!  the same launches and synchronisations whatever its size.
+   integer, parameter :: SOAP_BATCH_SITES_DEVICE = 32768
 
 !  What build_neighbors_list's last call formed rjs and xyz from, for the device
 !  to form them itself (gap_backend_gpu.f90). geometry_inline: the orthorhombic
@@ -1395,7 +1398,7 @@ contains
       subroutine get_number_of_atom_pairs(n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                           max_Gbytes_per_process, &
                                           i_beg_list, i_end_list, j_beg_list, j_end_list, &
-                                          central, contract, n_sparse, estimated_gb, count_all)
+                                          central, contract, n_sparse, estimated_gb, count_all, device_built)
 
          implicit none
 
@@ -1413,6 +1416,8 @@ contains
          real(dp), intent(out), optional :: estimated_gb
 !        Every listed pair, an upper bound, for a step with no host rjs.
          logical, intent(in), optional :: count_all
+!        The batches are built on the device (compute_soap's use_dev).
+         logical, intent(in), optional :: device_built
 
          integer, allocatable, intent(out) :: i_beg_list(:)
          integer, allocatable, intent(out) :: i_end_list(:)
@@ -1439,6 +1444,7 @@ contains
          integer :: n_central
          logical :: use_contract
          logical :: all_pairs
+         logical :: on_device
 
          n_sites = size(n_neigh)
          n_atom_pairs = size(rjs)
@@ -1495,8 +1501,15 @@ contains
 !   get_gap_soap is called even with no central site; two batches or more let
 !   the host prepare one while the device runs another.
          if (n_sites > 0) n_chunks = max(1, n_chunks)
-         if (n_central >= 2) n_chunks = max(2, n_chunks)
-         n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES - 1)/SOAP_BATCH_SITES)
+!   Batches built on the device have no preparation to hide: one will do.
+         on_device = .false.
+         if (present(device_built)) on_device = device_built
+         if (on_device) then
+            n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES_DEVICE - 1)/SOAP_BATCH_SITES_DEVICE)
+         else
+            if (n_central >= 2) n_chunks = max(2, n_chunks)
+            n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES - 1)/SOAP_BATCH_SITES)
+         end if
          if (n_chunks > n_sites) then
             n_chunks = n_sites
          end if
