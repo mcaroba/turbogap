@@ -232,7 +232,7 @@ __device__ void eval_energies_d(const double rcut, const double buffer, const in
 
     if constexpr (type == exp_k) {
       printf("\n This part has a bug related to the __syncthreads(). \n Look above to see how to fix it\n");
-      const auto my_energy = pref[offset] * exp(-0.5 * local_r * local_r);
+      const double my_energy = offset < n_sparse ? pref[offset] * exp(-0.5 * local_r * local_r) : 0.0;
       auto energy_to_reduce = my_energy;
       //reduction of energy from warp to single value, syncthreads should never happen (left for sanity reasons)
       __syncthreads();
@@ -243,10 +243,12 @@ __device__ void eval_energies_d(const double rcut, const double buffer, const in
         atomicAdd(&(energies[i]), fcut[2] * tmp);
       }
       if constexpr (do_forces) {
-        double drdq[3];
-        drdq[0] = (q[0] - qs[offset]) / sigma2_0;
-        drdq[1] = (q[1] - qs[offset + n_sparse]) / sigma2_1;
-        drdq[2] = (q[2] - qs[offset + 2 * n_sparse]) / sigma2_2;
+        double drdq[3] = {0.0, 0.0, 0.0};
+        if (offset < n_sparse) {
+          drdq[0] = (q[0] - qs[offset]) / sigma2_0;
+          drdq[1] = (q[1] - qs[offset + n_sparse]) / sigma2_1;
+          drdq[2] = (q[2] - qs[offset + 2 * n_sparse]) / sigma2_2;
+        }
 #pragma unroll
         for (int l = 0; l < 3; ++l) {
           // For atom 1
