@@ -37,7 +37,11 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   potential's cubic spline, `gpu_spline`/`gpu_spline_der`, lives here.
 - `gap_3b.cc` — the three-body descriptor. **Stays `.cc`** so the Makefile
   compiles it with `$(CC)`, which passes `-std=c++20`; it needs `<numbers>` and
-  `<bit>`.
+  `<bit>`. One warp per site (`kernel_3b`): the lanes compact the site's
+  in-range neighbours into shared memory with a ballot, then take each triplet
+  together, splitting its sparse points and summing four scalars from which
+  the energy, forces and virial follow, as `get_3b_energy_and_forces` in
+  `gap.f90` does.
 - `gap_soap_radial.cu` — the poly3 and poly3gauss radial expansions and their
   derivatives, plus the global scaling. Two ~200-line kernels; on a GH200 this
   is where `ncu` measures 5.5% achieved occupancy.
