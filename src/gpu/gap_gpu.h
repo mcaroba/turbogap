@@ -20,16 +20,18 @@ void gpu_zero_trunc(double* v, int* n_floored_d, int size, hipStream_t* stream);
 void gpu_zero_trunc_der(double* Qss_d, const double* v, int n_sites, int n_soap, hipStream_t* stream);
 
 // ---- gap_soap_radial.cu
+void gpu_set_soap_radial_tables(bool on);
 void gpu_get_radial_exp_coeff_poly3gauss(double* radial_exp_coeff_d, double* radial_exp_coeff_der_d, int* i_beg_d, int* i_end_d,
                                          double* global_scaling_d, int size_radial_exp_coeff_one, int size_radial_exp_coeff_two,
                                          int n_species, bool c_do_derivatives, int bintybint, double* rcut_hard_d, int* k2_i_site_d,
                                          int* k_2start_d, hipStream_t* stream);
-void gpu_radial_poly3gauss(int n_atom_pairs, int n_species, bool* mask_d, double* rjs_d, double* rcut_hard_d, int n_sites,
-                           int* n_neigh_d, int n_max, int n_temp, bool do_derivatives, double* exp_coeff_d, double* exp_coeff_der_d,
-                           double* rcut_soft_d, double* atom_sigma_d, double* exp_coeff_temp1_d, double* exp_coeff_temp2_d,
-                           double* exp_coeff_der_temp_d, int* i_beg, int* i_end, double* atom_sigma_scaling_d, int mode,
-                           int radial_enhancement, double* amplitude_scaling_d, int* alpha_max_d, double* nf_d, int n_temp_der,
-                           double* W_d, hipStream_t* stream);
+void gpu_radial_poly3gauss(int n_atom_pairs, int n_species, bool* mask_d, double* rjs_d, double* rcut_hard_d, int* k2_i_site_d,
+                           int* k2_start_d, int n_max, int n_temp, bool do_derivatives, double* exp_coeff_d,
+                           double* exp_coeff_der_d, double* rcut_soft_d, double* atom_sigma_d, double* exp_coeff_temp1_d,
+                           double* exp_coeff_temp2_d, double* exp_coeff_der_temp_d, int* i_beg, int* i_end,
+                           double* atom_sigma_scaling_d, int mode, int radial_enhancement, double* amplitude_scaling_d,
+                           int* alpha_max_d, double* nf_d, int n_temp_der, double* W_d, double* global_scaling_d,
+                           hipStream_t* stream);
 void gpu_radial_poly3(int n_atom_pairs, int n_species, bool* mask_d, double* rjs_d, double* rcut_hard_d, int n_sites,
                       int* n_neigh_d, int n_max, int n_temp, bool do_derivatives, double* exp_coeff_d, double* exp_coeff_der_d,
                       double* rcut_soft_d, double* atom_sigma_d, double* exp_coeff_temp1_d, double* exp_coeff_temp2_d,

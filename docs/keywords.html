@@ -916,13 +916,13 @@ footer {
 <td class="de">How heavily the lattice degrees of freedom count against the atomic ones in a gd-box relaxation. The lattice is optimized in the scaled variable gd_box_weight*sqrt(n_sites)*A*diag(1/|a0|,1/|b0|,1/|c0|), which is what lets one step length serve both blocks. Larger values make the cell move more slowly than the atoms.</td>
 <td class="dp"><span class="dep">needs <code>optimize</code></span><span class="dep">see <code>optimize</code></span><span class="dep">see <code>max_opt_step</code></span></td>
 </tr>
-<tr data-h="interpolation_tables interpolate the distance_2b sums from a table built once per descriptor instead of summing over the sparse points for every pair. a table further than 1e-10 of its largest value from the exact sums is not used. energies and forces move by ~1e-8 relative." data-m="predict md mc soap ipi">
+<tr data-h="interpolation_tables interpolate the distance_2b sums, and on the gpu the poly3gauss soap radial expansion of non-central pairs, from tables in r built once per descriptor and checked against the exact values (2b: 1e-10 of the largest; radial: 1e-8 per interval). results move by ~1e-8 relative." data-m="predict md mc soap ipi">
 <td class="kw"><code>interpolation_tables</code></td>
 <td class="ty">logical</td>
 <td class="df"><code>false</code></td>
 <td class="un"></td>
 <td class="mo">all</td>
-<td class="de">Interpolate the distance_2b sums from a table built once per descriptor instead of summing over the sparse points for every pair. A table further than 1e-10 of its largest value from the exact sums is not used. Energies and forces move by ~1e-8 relative.</td>
+<td class="de">Interpolate the distance_2b sums, and on the GPU the poly3gauss SOAP radial expansion of non-central pairs, from tables in r built once per descriptor and checked against the exact values (2b: 1e-10 of the largest; radial: 1e-8 per interval). Results move by ~1e-8 relative.</td>
 <td class="dp"></td>
 </tr>
 <tr data-h="max_opt_step largest distance any atom may move in one gradient-descent step. the step size is chosen so that the biggest displacement equals this." data-m="predict md mc soap ipi">

@@ -44,7 +44,10 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   `gap.f90` does.
 - `gap_soap_radial.cu` — the poly3 and poly3gauss radial expansions and their
   derivatives, plus the global scaling. Two ~200-line kernels; on a GH200 this
-  is where `ncu` measures 5.5% achieved occupancy.
+  is where `ncu` measures 5.5% achieved occupancy. With `interpolation_tables`
+  the non-central poly3gauss pairs come off a table in r cached on the device,
+  built by the exact routine and checked at every interval midpoint; rejected
+  intervals stay exact. That kernel also applies the global scaling.
 - `gap_soap_angular.cu` — associated Legendre arrays, the `exp(i m phi)`
   coefficients and their derivatives, and the `cnk` contraction. For
   `gpu_soap_pair_contract` (`gpu_get_exp_coeff_contract`) only the

@@ -2553,9 +2553,9 @@ contains
          call check_iostatus(iostatus, keyword)
          if (rank == 0) call print_parameter("soap_contract", params%soap_contract)
          !> @kw interpolation_tables
-         !> Interpolate the distance_2b sums from a table built once per descriptor instead of
-         !> summing over the sparse points for every pair. A table further than 1e-10 of its largest
-         !> value from the exact sums is not used. Energies and forces move by ~1e-8 relative.
+         !> Interpolate the distance_2b sums, and on the GPU the poly3gauss SOAP radial expansion of
+         !> non-central pairs, from tables in r built once per descriptor and checked against the
+         !> exact values (2b: 1e-10 of the largest; radial: 1e-8 per interval). Results move by ~1e-8 relative.
       else if (keyword == 'interpolation_tables') then
          backspace (unit)
          read (unit, *, iostat=iostatus) cjunk, cjunk, params%interpolation_tables

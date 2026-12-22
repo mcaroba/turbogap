@@ -218,6 +218,11 @@ MODULE F_B_C
          real(c_double), value :: e0
       end subroutine
 
+      subroutine gpu_set_soap_radial_tables(on) bind(C, name="gpu_set_soap_radial_tables")
+         use iso_c_binding
+         logical(c_bool), value :: on
+      end subroutine gpu_set_soap_radial_tables
+
       subroutine gpu_set_device(my_rank) bind(C, name="cuda_set_device")
          use iso_c_binding
          integer(c_int), value :: my_rank
@@ -603,17 +608,19 @@ MODULE F_B_C
          logical(c_bool), value :: c_do_derivatives
       end subroutine
 
-      subroutine gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, n_sites, n_neigh_d, n_max, &
+      subroutine gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, k2_i_site_d, k2_start_d, &
+                                       n_max, &
                                        ntemp, do_derivatives, exp_coeff_d, exp_coeff_der_d, rcut_soft_d, atom_sigma_d, &
                                        exp_coeff_temp1_d, exp_coeff_temp2_d, exp_coeff_der_temp_d, i_beg, i_end, &
                                        atom_sigma_scaling_d, mode, radial_enhancement, amplitude_scaling_d, alpha_max_d, &
-                                       nf_d, ntemp_der_d, W_d, gpu_stream) &
+                                       nf_d, ntemp_der_d, W_d, global_scaling_d, gpu_stream) &
          bind(C, name="gpu_radial_poly3gauss")
          use iso_c_binding
          type(c_ptr), value :: mask_d
          type(c_ptr), value :: rjs_d
          type(c_ptr), value :: rcut_hard_d
-         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: k2_i_site_d
+         type(c_ptr), value :: k2_start_d
          type(c_ptr), value :: exp_coeff_d
          type(c_ptr), value :: exp_coeff_der_d
          type(c_ptr), value :: rcut_soft_d
@@ -628,10 +635,10 @@ MODULE F_B_C
          type(c_ptr), value :: alpha_max_d
          type(c_ptr), value :: nf_d
          type(c_ptr), value :: W_d
+         type(c_ptr), value :: global_scaling_d
          type(c_ptr) :: gpu_stream
          integer(c_int), value :: n_atom_pairs
          integer(c_int), value :: n_species
-         integer(c_int), value :: n_sites
          integer(c_int), value :: ntemp
          integer(c_int), value :: n_max
          integer(c_int), value :: mode
