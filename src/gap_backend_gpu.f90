@@ -29,6 +29,7 @@ module gap_backend
 
    use types
    use gap
+   use gap_2b_sums, only: interpolation_tables_on, tab2b, tab2b_get
    use timing
    use F_B_C
    use iso_c_binding
@@ -199,10 +200,14 @@ contains
       real(dp), allocatable, target :: alphas_all(:)
       real(dp), allocatable, target :: cutoff_all(:)
       real(dp), allocatable, target :: qs_all(:)
+      real(dp), allocatable, target :: gh_all(:, :)
+      integer, allocatable :: tab_it(:)
+      type(c_ptr) :: gh_d
       integer :: i
       integer :: n
       integer :: off
       integer :: n_sparse
+      integer :: n_nodes
       integer(c_size_t) :: st_n_sites_double
       integer(c_size_t) :: st_virial
       logical(c_bool) :: c_do_forces
@@ -245,8 +250,8 @@ contains
       call gpu_malloc_async(virial_2b_d, st_virial, gpu_stream)
       call cpy_htod(c_loc(virial_2b), virial_2b_d, st_virial, gpu_stream)
 
-      allocate (desc_int(1:4, 1:n_distance_2b))
-      allocate (desc_real(1:3, 1:n_distance_2b))
+      allocate (desc_int(1:6, 1:n_distance_2b))
+      allocate (desc_real(1:4, 1:n_distance_2b))
       n_sparse = 0
       do i = 1, n_distance_2b
          n_sparse = n_sparse + distance_2b_hypers(i)%n_sparse
@@ -269,14 +274,43 @@ contains
          qs_all(off + 1:off + n) = distance_2b_hypers(i)%Qs(1:n, 1)
          off = off + n
       end do
+
+!   The host's tables, for the descriptors whose table passed its check:
+!   desc_int(5) is its first node in gh_all, -1 for exact sums.
+      allocate (tab_it(1:n_distance_2b))
+      tab_it = 0
+      n_nodes = 0
+      desc_int(5, 1:n_distance_2b) = -1
+      desc_int(6, 1:n_distance_2b) = 0
+      desc_real(4, 1:n_distance_2b) = 0.d0
+      if (interpolation_tables_on) then
+         do i = 1, n_distance_2b
+            n = distance_2b_hypers(i)%n_sparse
+            call tab2b_get(distance_2b_hypers(i)%rcut, distance_2b_hypers(i)%delta, distance_2b_hypers(i)%sigma, &
+                           distance_2b_hypers(i)%alphas(1:n), distance_2b_hypers(i)%cutoff(1:n), &
+                           distance_2b_hypers(i)%Qs(1:n, 1), tab_it(i))
+            if (.not. tab2b(tab_it(i))%ok) cycle
+            desc_int(5, i) = n_nodes
+            desc_int(6, i) = tab2b(tab_it(i))%n
+            desc_real(4, i) = tab2b(tab_it(i))%inv_h
+            n_nodes = n_nodes + tab2b(tab_it(i))%n + 7
+         end do
+      end if
+      allocate (gh_all(1:2, 1:max(1, n_nodes)))
+      gh_all = 0.d0
+      do i = 1, n_distance_2b
+         if (desc_int(5, i) < 0) cycle
+         gh_all(1:2, desc_int(5, i) + 1:desc_int(5, i) + desc_int(6, i) + 7) = tab2b(tab_it(i))%gh
+      end do
       desc_int_d = to_device(c_loc(desc_int), int(sizeof(desc_int), c_size_t))
       desc_real_d = to_device(c_loc(desc_real), int(sizeof(desc_real), c_size_t))
       alphas_d = to_device(c_loc(alphas_all), int(sizeof(alphas_all), c_size_t))
       cutoff_d = to_device(c_loc(cutoff_all), int(sizeof(cutoff_all), c_size_t))
       qs_d = to_device(c_loc(qs_all), int(sizeof(qs_all), c_size_t))
+      gh_d = to_device(c_loc(gh_all), int(sizeof(gh_all), c_size_t))
 
       call gpu_get_2b_all(i_beg, i_end, sum(n_neigh(i_beg:i_end)), n_distance_2b, desc_int_d, desc_real_d, alphas_d, &
-                          cutoff_d, qs_d, 0.5d0, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, c_do_forces, &
+                          cutoff_d, qs_d, gh_d, 0.5d0, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, c_do_forces, &
                           energies_2b_d, forces_2b_d, virial_2b_d, gpu_stream)
 
       call gpu_free_async(desc_int_d, gpu_stream)
@@ -284,6 +318,7 @@ contains
       call gpu_free_async(alphas_d, gpu_stream)
       call gpu_free_async(cutoff_d, gpu_stream)
       call gpu_free_async(qs_d, gpu_stream)
+      call gpu_free_async(gh_d, gpu_stream)
 
 !     The kernel accumulates into the device buffers, which held the host
 !     totals on entry.

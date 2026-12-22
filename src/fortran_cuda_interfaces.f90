@@ -714,7 +714,7 @@ MODULE F_B_C
       end subroutine
 
       subroutine gpu_get_2b_all(i_beg, i_end, n_pairs, n_desc, desc_int_d, desc_real_d, alphas_d, cutoff_d, Qs_d, &
-                                buffer, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, do_forces, energies_d, &
+                                gh_d, buffer, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, do_forces, energies_d, &
                                 forces_d, virial_d, gpu_stream) &
          bind(C, name="gpu_get_2b_all")
          use iso_c_binding
@@ -727,6 +727,7 @@ MODULE F_B_C
          type(c_ptr), value :: alphas_d
          type(c_ptr), value :: cutoff_d
          type(c_ptr), value :: Qs_d
+         type(c_ptr), value :: gh_d
          real(c_double), value :: buffer
          type(c_ptr), value :: n_neigh_d
          type(c_ptr), value :: species_d

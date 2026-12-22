@@ -106,9 +106,9 @@ void gpu_soap_dipole(int n_sites, double* Qss_d, int n_soap, int* beg_index_d, d
 
 // ---- gap_2b.cu
 void gpu_get_2b_all(int i_beg, int i_end, int n_pairs, int n_desc, int* desc_int_d, double* desc_real_d, double* alphas_d,
-                    double* cutoff_d, double* Qs_d, double buffer, int* n_neigh_d, int* species_d, int* neighbor_species_d,
-                    double* rjs_d, double* xyz_d, bool do_forces, double* energies_d, double* forces_d, double* virial_d,
-                    hipStream_t* stream);
+                    double* cutoff_d, double* Qs_d, double* gh_d, double buffer, int* n_neigh_d, int* species_d,
+                    int* neighbor_species_d, double* rjs_d, double* xyz_d, bool do_forces, double* energies_d, double* forces_d,
+                    double* virial_d, hipStream_t* stream);
 void gpu_get_core_pot_all(int i_beg, int i_end, int n_pairs, int n_desc, int* desc_int_d, double* desc_real_d, double* x_d,
                           double* V_d, double* dVdx2_d, int* n_neigh_d, int* species_d, int* neighbor_species_d, double* rjs_d,
                           double* xyz_d, bool do_forces, double* energies_d, double* forces_d, double* virial_d,
