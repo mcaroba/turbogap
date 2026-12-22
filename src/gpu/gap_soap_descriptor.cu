@@ -1059,8 +1059,8 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
   int l_max = e.l_max;
 
   // Through q = p/|p|: dE/dp = (G - q (q.G)) / |p|, site-major Gp(s, i) for
-  // contract_h's row reads. 32 lanes per site: lane 0 forms q.G in s order, the
-  // lanes share the elements; the same expressions, the same bits.
+  // contract_h's row reads. 32 lanes per site form q.G in s order and share the
+  // elements; the same expressions, the same bits.
   double* Gp_d;
   hipMallocAsync((void**) &Gp_d, sizeof(double) * n_sites * n_soap, stream[0]);
   tg_parallel_for_long(
@@ -1068,15 +1068,20 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
       TG_LAMBDA(const long long t) {
         const int i = (int) (t / 32);
         const int lane = (int) (t % 32);
+        // 32 terms loaded at a time, accumulated by every lane in s order
+        // through shuffles: term by term, lane 0's walk.
         double qg = 0.0;
-        if (lane == 0)
-          for (int s = 0; s < n_soap; s++)
-            qg += e.soap_d[s + i * n_soap] * G_d[i + s * n_sites];
-#ifdef CUDA
-        qg = __shfl_sync(0xffffffffu, qg, 0, 32);
-#else
-        qg = __shfl(qg, 0, 32);
-#endif
+        for (int c = 0; c < n_soap; c += 32) {
+          double a = 0.0;
+          double b = 0.0;
+          if (c + lane < n_soap) {
+            a = e.soap_d[c + lane + i * n_soap];
+            b = G_d[i + (c + lane) * n_sites];
+          }
+          const int m = (n_soap - c < 32) ? n_soap - c : 32;
+          for (int r = 0; r < m; r++)
+            qg += TG_SHFL(a, r) * TG_SHFL(b, r);
+        }
         double inv = 1.0 / e.sqrt_dot_d[i];
         for (int s = lane; s < n_soap; s += 32)
           Gp_d[s + (long long) n_soap * i] = (G_d[i + s * n_sites] - e.soap_d[s + i * n_soap] * qg) * inv;
@@ -1214,16 +1219,44 @@ extern "C" void gpu_soap_pair_contract(double* G_d, double sign, double* pair_d,
     hipFreeAsync(part_d, stream[0]);
 
   // The central pair is minus the sum of the site's others, in their order.
+  // One thread per site, four pairs' loads issued before their subtractions,
+  // which stay in pair order. A warp per site repeats the work 32 times.
   tg_parallel_for(
       "turbogap_soap_contract_self", n_sites, stream,
       TG_LAMBDA(const int i) {
-        int k3 = e.k2_start_d[i];
-        for (int c = 0; c < 3; c++) {
-          double s = 0.0;
-          for (int j = 1; j < e.n_neigh_d[i]; j++)
-            s -= pair_d[3 * (k3 + j) + c];
-          pair_d[3 * k3 + c] = s;
+        const int k3 = e.k2_start_d[i];
+        const int nn = e.n_neigh_d[i];
+        const double* p = pair_d + 3LL * k3;
+        double sx = 0.0;
+        double sy = 0.0;
+        double sz = 0.0;
+        int j = 1;
+        for (; j + 4 <= nn; j += 4) {
+          const double x0 = p[3 * j], y0 = p[3 * j + 1], z0 = p[3 * j + 2];
+          const double x1 = p[3 * j + 3], y1 = p[3 * j + 4], z1 = p[3 * j + 5];
+          const double x2 = p[3 * j + 6], y2 = p[3 * j + 7], z2 = p[3 * j + 8];
+          const double x3 = p[3 * j + 9], y3 = p[3 * j + 10], z3 = p[3 * j + 11];
+          sx -= x0;
+          sx -= x1;
+          sx -= x2;
+          sx -= x3;
+          sy -= y0;
+          sy -= y1;
+          sy -= y2;
+          sy -= y3;
+          sz -= z0;
+          sz -= z1;
+          sz -= z2;
+          sz -= z3;
         }
+        for (; j < nn; j++) {
+          sx -= p[3 * j];
+          sy -= p[3 * j + 1];
+          sz -= p[3 * j + 2];
+        }
+        pair_d[3LL * k3] = sx;
+        pair_d[3LL * k3 + 1] = sy;
+        pair_d[3LL * k3 + 2] = sz;
       },
       tpb);
 

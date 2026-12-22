@@ -71,4 +71,11 @@ inline void gpuAssert(hipError_t code, const char* file, int line, bool abort = 
     }                                                                                                                              \
   } while (0)
 
+// A whole-warp shuffle: lane src's v, to every lane of a full warp of 32.
+#ifdef CUDA
+#define TG_SHFL(v, src) __shfl_sync(0xffffffffu, (v), (src), 32)
+#else
+#define TG_SHFL(v, src) __shfl((v), (src), 32)
+#endif
+
 #endif // TURBOGAP_GPU_COMMON_H

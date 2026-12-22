@@ -99,10 +99,12 @@ __global__ void cuda_soap_forces_virial_two(int n_sites, double* Qss_d, int n_so
 // pairs. Integer maps; the host used to walk every pair for them.
 extern "C" void gpu_pair_indices(int n_sites, int n_sites0, int* pair_start_d, int* neighbors_list_d, int* l_index_d,
                                  int* j2_index_d, hipStream_t* stream) {
+  // One warp per site, its lanes across the site's pairs.
   tg_parallel_for(
-      "turbogap_soap_pair_site", n_sites, stream,
-      TG_LAMBDA(const int i) {
-        for (int k = pair_start_d[i]; k < pair_start_d[i + 1]; k++) {
+      "turbogap_soap_pair_site", n_sites * 32, stream,
+      TG_LAMBDA(const int t) {
+        const int i = t >> 5;
+        for (int k = pair_start_d[i] + (t & 31); k < pair_start_d[i + 1]; k += 32) {
           l_index_d[k] = i + 1;
           j2_index_d[k] = (neighbors_list_d[k] - 1) % n_sites0 + 1;
         }

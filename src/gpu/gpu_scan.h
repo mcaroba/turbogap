@@ -11,6 +11,9 @@ void recursiveReduce(int* d_in, int* d_out, int n, hipStream_t* stream);
 // In-place inclusive prefix sum over n ints.
 void inclusiveScan(int* d_data_out, int n, hipStream_t* stream);
 
+// Integer scan, inclusive or exclusive; out may be in (gpu_scan.cu).
+void gpu_scan_int(const int* in, int* out, int n, bool exclusive, hipStream_t* stream);
+
 // Zero every prefix-sum entry whose flag is zero, so the result is a compaction
 // index for the flagged pairs and nothing else.
 //

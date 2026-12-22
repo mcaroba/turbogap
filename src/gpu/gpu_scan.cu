@@ -44,6 +44,17 @@ void inclusiveScan(int* d_data_out, int n, hipStream_t* stream) {
   tg_inclusive_scan_int("turbogap_scan_flags", d_data_out, n, stream);
 }
 
+// The exclusive form needs out != in here (the callers' case).
+void gpu_scan_int(const int* in, int* out, int n, bool exclusive, hipStream_t* stream) {
+  if (n <= 0)
+    return;
+  if (out != in)
+    gpuErrchk(hipMemcpyAsync(out, in, (size_t) n * sizeof(int), hipMemcpyDeviceToDevice, stream[0]));
+  tg_inclusive_scan_int("turbogap_scan_int", out, n, stream);
+  if (exclusive)
+    tg_parallel_for("turbogap_scan_exclusive", n, stream, TG_LAMBDA(const int i) { out[i] -= in[i]; }, tpb);
+}
+
 #else // the hand-written CUDA/HIP primitives
 
 //------------------------------------------------------------//
@@ -102,148 +113,100 @@ void recursiveReduce(int* d_in, int* d_out, int n, hipStream_t* stream) {
 
 
 //------------------------------------------------------------//
-//---------------------   Scan Kernel   ----------------------//
+//---------------------   Scan Kernels   ---------------------//
 //------------------------------------------------------------//
-// Kernel for the inclusive scan using shared memory with dynamic padding
-__global__ void inclusiveScanKernel(int* d_data, int* d_blockSums, int n) {
-  // Shared memory with padding to avoid bank conflicts
-  __shared__ int sharedData[BLOCK_SIZE * 2 + BLOCK_SIZE / NUM_BANKS];
+// An integer scan in three launches, exact in any order: each block's total, an
+// exclusive scan of the totals in one block, then each block's scan offset by its
+// total. Raw: cooperating blocks.
+#define SCAN_TPB 256
+#define SCAN_ITEMS 8
+#define SCAN_TILE (SCAN_TPB * SCAN_ITEMS)
 
-  // Calculate thread and global indices
-  int tid = threadIdx.x;
-  int globalIndexA = 2 * blockIdx.x * blockDim.x + tid;
-  int globalIndexB = globalIndexA + blockDim.x;
-
-  // Calculate bank offsets to avoid conflicts
-  int bankOffsetA = tid + (tid >> LOG_NUM_BANKS);                             // Bank offset for the first element
-  int bankOffsetB = bankOffsetA + blockDim.x + (blockDim.x >> LOG_NUM_BANKS); // Bank offset for the second element
-
-  // Load data into shared memory with padding
-  sharedData[bankOffsetA] = (globalIndexA < n) ? d_data[globalIndexA] : 0;
-  sharedData[bankOffsetB] = (globalIndexB < n) ? d_data[globalIndexB] : 0;
-
-  int ai;
-  int bi;
-
-  // Up-sweep (reduce) phase
-  int offset = 1;
-  for (int d = blockDim.x; d > 0; d >>= 1) {
-    __syncthreads();
-    if (tid < d) {
-      ai = (offset * (2 * tid + 1)) - 1;
-      bi = (offset * (2 * tid + 2)) - 1;
-
-      // Adjust indices for bank conflicts
-      ai += ai >> LOG_NUM_BANKS;
-      bi += bi >> LOG_NUM_BANKS;
-
-      sharedData[bi] += sharedData[ai];
-    }
-    offset *= 2;
-  }
-
-  // Clear the last element for the down-sweep phase
-  if (tid == 0) {
-    int lastIndex = (2 * blockDim.x - 1) + ((2 * blockDim.x - 1) >> LOG_NUM_BANKS);
-    d_blockSums[blockIdx.x] = sharedData[lastIndex];
-    sharedData[lastIndex] = 0;
-  }
-
-  // Down-sweep phase
-  for (int d = 1; d < 2 * blockDim.x; d *= 2) {
-    offset >>= 1;
-    __syncthreads();
-    if (tid < d) {
-      ai = (offset * (2 * tid + 1)) - 1;
-      bi = (offset * (2 * tid + 2)) - 1;
-
-      // Adjust indices for bank conflicts
-      ai += ai >> LOG_NUM_BANKS;
-      bi += bi >> LOG_NUM_BANKS;
-
-      int temp = sharedData[ai];
-      sharedData[ai] = sharedData[bi];
-      sharedData[bi] += temp;
-    }
-  }
-
+__device__ __forceinline__ int scan_block_inclusive(int v, int* sh) {
+  const int t = threadIdx.x;
+  sh[t] = v;
   __syncthreads();
-
-  // Write the results back to global memory
-  if (globalIndexA < n)
-    d_data[globalIndexA] = sharedData[bankOffsetA];
-  if (globalIndexB < n)
-    d_data[globalIndexB] = sharedData[bankOffsetB];
+  for (int off = 1; off < SCAN_TPB; off <<= 1) {
+    const int u = (t >= off) ? sh[t - off] : 0;
+    __syncthreads();
+    sh[t] += u;
+    __syncthreads();
+  }
+  const int r = sh[t];
+  __syncthreads();
+  return r;
 }
 
-// Kernel to add block sums to each element
-// out[n-1] = out[n-2] + input[n-1]. See the note in inclusiveScan.
-__global__ void fixLastInclusiveKernel(int* d_data_out, int n) {
-  if (threadIdx.x == 0 && blockIdx.x == 0 && n >= 2) {
-    d_data_out[n - 1] += d_data_out[n - 2];
+__global__ void __launch_bounds__(SCAN_TPB) scan_tile_totals(const int* in, int n, int* totals) {
+  __shared__ int sh[SCAN_TPB];
+  const long long base = (long long) blockIdx.x * SCAN_TILE + (long long) threadIdx.x * SCAN_ITEMS;
+  int s = 0;
+  for (int k = 0; k < SCAN_ITEMS; k++)
+    if (base + k < n)
+      s += in[base + k];
+  const int r = scan_block_inclusive(s, sh);
+  if (threadIdx.x == SCAN_TPB - 1)
+    totals[blockIdx.x] = r;
+}
+
+__global__ void __launch_bounds__(SCAN_TPB) scan_totals_exclusive(int* totals, int nb) {
+  __shared__ int sh[SCAN_TPB];
+  int carry = 0;
+  for (int b0 = 0; b0 < nb; b0 += SCAN_TPB) {
+    const int i = b0 + threadIdx.x;
+    const int v = (i < nb) ? totals[i] : 0;
+    const int r = scan_block_inclusive(v, sh);
+    if (i < nb)
+      totals[i] = carry + r - v;
+    // Every thread holds the tile's total in the last lane's r.
+    sh[threadIdx.x] = r;
+    __syncthreads();
+    carry += sh[SCAN_TPB - 1];
+    __syncthreads();
   }
 }
 
-__global__ void addBlockSumsKernel(int* d_data, int* d_blockSums, int n) {
-  int globalIndex = threadIdx.x + blockIdx.x * blockDim.x * 2;
-  if (blockIdx.x > 0) {
-    int blockSum = d_blockSums[blockIdx.x - 1];
-    if (globalIndex < n)
-      d_data[globalIndex] += blockSum;
-    if (globalIndex + blockDim.x < n)
-      d_data[globalIndex + blockDim.x] += blockSum;
+__global__ void __launch_bounds__(SCAN_TPB) scan_tile_apply(const int* in, int* out, int n, const int* offsets, int exclusive) {
+  __shared__ int sh[SCAN_TPB];
+  const long long base = (long long) blockIdx.x * SCAN_TILE + (long long) threadIdx.x * SCAN_ITEMS;
+  int v[SCAN_ITEMS];
+  int s = 0;
+  for (int k = 0; k < SCAN_ITEMS; k++) {
+    v[k] = (base + k < n) ? in[base + k] : 0;
+    s += v[k];
+  }
+  int run = offsets[blockIdx.x] + scan_block_inclusive(s, sh) - s;
+  for (int k = 0; k < SCAN_ITEMS; k++) {
+    if (exclusive) {
+      if (base + k < n)
+        out[base + k] = run;
+      run += v[k];
+    } else {
+      run += v[k];
+      if (base + k < n)
+        out[base + k] = run;
+    }
   }
 }
 
-// Function to perform an inclusive scan on an array
+// out(i) = in(0) + ... + in(i) (inclusive) or in(0) + ... + in(i - 1)
+// (exclusive); out may be in.
+void gpu_scan_int(const int* in, int* out, int n, bool exclusive, hipStream_t* stream) {
+  if (n <= 0)
+    return;
+  const int nb = (int) (((long long) n + SCAN_TILE - 1) / SCAN_TILE);
+  int* totals;
+  gpuErrchk(hipMallocAsync(&totals, (size_t) nb * sizeof(int), stream[0]));
+  scan_tile_totals<<<nb, SCAN_TPB, 0, stream[0]>>>(in, n, totals);
+  scan_totals_exclusive<<<1, SCAN_TPB, 0, stream[0]>>>(totals, nb);
+  scan_tile_apply<<<nb, SCAN_TPB, 0, stream[0]>>>(in, out, n, totals, exclusive ? 1 : 0);
+  gpuErrchk(hipFreeAsync(totals, stream[0]));
+}
+
+// Function to perform an inclusive scan on an array, in place
 void inclusiveScan(int* d_data_out, int n, hipStream_t* stream) {
-  // Calculate the size needed for padding
-  int paddedN = ((n + BLOCK_SIZE * 2 - 1) / (BLOCK_SIZE * 2)) * (BLOCK_SIZE * 2); //+ 1;
-  size_t size = paddedN * sizeof(int);
-
-  // Allocate memory on the device
-  int* d_data;
-  int* d_blockSums;
-  gpuErrchk(hipMallocAsync(&d_data, size, stream[0]));
-  gpuErrchk(hipMallocAsync(&d_blockSums, ((n + BLOCK_SIZE * 2 - 1) / (BLOCK_SIZE * 2)) * sizeof(int), stream[0]));
-
-  // Copy data into buffer
-  gpuErrchk(hipMemcpyAsync(d_data, d_data_out, n * sizeof(int), hipMemcpyDeviceToDevice, stream[0]));
-  gpuErrchk(hipMemsetAsync(d_data + n, 0, (paddedN - n) * sizeof(int), stream[0])); // Zero out padding
-
-  // Calculate the number of blocks needed
-  int numBlocks = (n + BLOCK_SIZE * 2 - 1) / (BLOCK_SIZE * 2);
-
-  //  printf("\n In recursive scan, numBlocks = %d", numBlocks);
-
-
-  // Launch kernel for the main scan operation
-
-
-  inclusiveScanKernel<<<numBlocks, BLOCK_SIZE, 0, stream[0]>>>(d_data, d_blockSums, n);
-
-  // If there are multiple blocks, perform a scan on the block sums
-  if (numBlocks > 1) {
-    inclusiveScan(d_blockSums, numBlocks, stream);
-    //    hipStre();
-    // Add block sums to each element in the array
-    addBlockSumsKernel<<<numBlocks, BLOCK_SIZE, 0, stream[0]>>>(d_data, d_blockSums, n);
-  }
-
-  // Shifted by one, which turns the kernel's exclusive scan into an inclusive
-  // one -- for every element but the last, whose value the kernel never wrote.
-  gpuErrchk(hipMemcpyAsync(d_data_out, d_data + 1, (n - 1) * sizeof(int), hipMemcpyDeviceToDevice, stream[0]));
-
-  // d_data_out[n-1] still holds the caller's own last input at this point, so
-  // adding the element before it -- now the last exclusive value -- completes
-  // the scan. n == 1 needs nothing: one element is its own inclusive scan.
-  fixLastInclusiveKernel<<<1, 1, 0, stream[0]>>>(d_data_out, n);
-
-  // Free device memory
-  gpuErrchk(hipFreeAsync(d_data, stream[0]));
-  gpuErrchk(hipFreeAsync(d_blockSums, stream[0]));
+  gpu_scan_int(d_data_out, d_data_out, n, false, stream);
 }
-
 
 #endif // _KOKKOS
 

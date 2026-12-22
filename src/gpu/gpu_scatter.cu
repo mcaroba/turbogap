@@ -46,13 +46,13 @@
 #include "gpu_backend.h"
 #include "gpu_common.h"
 #include "gpu_scatter.h"
+#include "gpu_scan.h"
 
 #define TPB_SCAT 128
 
-// Pairs per block in the scan and in the virial reduction. Both walk their
-// chunk sequentially in one thread, so this trades that serial length against
-// the number of chunks the second level has to walk.
-#define SCAT_CHUNK 256
+// Pairs per chunk in the virial reduction. Each chunk is walked sequentially
+// in one thread, so this trades that serial length against the number of
+// chunks the second level has to walk.
 #define VIRIAL_CHUNK 256
 
 // The chunk totals summed in chunk order by nine threads, one per component,
@@ -91,17 +91,13 @@ void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, co
   if (n_pairs <= 0 || n_sites <= 0)
     return;
 
-  const int n_chunks = (n_sites + SCAT_CHUNK - 1) / SCAT_CHUNK;
-
   int* counts;
-  int* chunk_sum;
   int* begin;
   int* cursor;
   int* bucket;
   int* ordered;
   int* owner;
   gpuErrchk(hipMallocAsync(&counts, (size_t) n_sites * sizeof(int), stream[0]));
-  gpuErrchk(hipMallocAsync(&chunk_sum, (size_t) n_chunks * sizeof(int), stream[0]));
   gpuErrchk(hipMallocAsync(&begin, (size_t) n_sites * sizeof(int), stream[0]));
   gpuErrchk(hipMallocAsync(&cursor, (size_t) n_sites * sizeof(int), stream[0]));
   gpuErrchk(hipMallocAsync(&bucket, (size_t) n_pairs * sizeof(int), stream[0]));
@@ -117,47 +113,8 @@ void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, co
       "turbogap_scatter_count", n_pairs, stream, TG_LAMBDA(const int l) { TG_ATOMIC_ADD(&counts[j2_index_d[l] - 1], 1); },
       TPB_SCAT);
 
-  // scan, level one: each chunk's total, summed in one thread so the
-  // arithmetic is plainly what it looks like.
-  tg_parallel_for(
-      "turbogap_scatter_chunk_sums", n_chunks, stream,
-      TG_LAMBDA(const int b) {
-        const int beg = b * SCAT_CHUNK;
-        const int end = (beg + SCAT_CHUNK < n_sites) ? beg + SCAT_CHUNK : n_sites;
-        int s = 0;
-        for (int j = beg; j < end; j++)
-          s += counts[j];
-        chunk_sum[b] = s;
-      },
-      TPB_SCAT);
-
-  // level two: an exclusive scan of the chunk totals, one thread. n_sites /
-  // SCAT_CHUNK iterations -- a few thousand for a million atoms.
-  tg_parallel_for(
-      "turbogap_scatter_scan_chunks", 1, stream,
-      TG_LAMBDA(const int) {
-        int running = 0;
-        for (int b = 0; b < n_chunks; b++) {
-          const int c = chunk_sum[b];
-          chunk_sum[b] = running;
-          running += c;
-        }
-      },
-      1);
-
-  // level three: the exclusive scan within each chunk, offset by its base.
-  tg_parallel_for(
-      "turbogap_scatter_scan_within", n_chunks, stream,
-      TG_LAMBDA(const int b) {
-        const int beg = b * SCAT_CHUNK;
-        const int end = (beg + SCAT_CHUNK < n_sites) ? beg + SCAT_CHUNK : n_sites;
-        int running = chunk_sum[b];
-        for (int j = beg; j < end; j++) {
-          begin[j] = running;
-          running += counts[j];
-        }
-      },
-      TPB_SCAT);
+  // begin: the exclusive scan of the counts, integers, exact in any order.
+  gpu_scan_int(counts, begin, n_sites, true, stream);
 
   // place: drop each pair into its atom's slice. The slot comes from an
   // integer atomic, so the slice holds the right pairs in an arbitrary order.
@@ -190,19 +147,41 @@ void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, co
       },
       TPB_SCAT);
 
-  // gather: sum each slice in that order.
+  // gather: each slice summed in that order, one thread per atom, four pairs'
+  // loads issued before their additions. A warp per atom repeats the work 32
+  // times, a loss when ranks share the device.
   tg_parallel_for(
       "turbogap_scatter_gather", n_sites, stream,
       TG_LAMBDA(const int j) {
         const int k = counts[j];
         if (k == 0)
           return;
-        const int b0 = begin[j];
+        const int* o = ordered + begin[j];
         double fx = 0.0;
         double fy = 0.0;
         double fz = 0.0;
-        for (int r = 0; r < k; r++) {
-          const int l = ordered[b0 + r];
+        int r = 0;
+        for (; r + 4 <= k; r += 4) {
+          const int l0 = o[r], l1 = o[r + 1], l2 = o[r + 2], l3 = o[r + 3];
+          const double x0 = pair_force_d[3 * l0], y0 = pair_force_d[3 * l0 + 1], z0 = pair_force_d[3 * l0 + 2];
+          const double x1 = pair_force_d[3 * l1], y1 = pair_force_d[3 * l1 + 1], z1 = pair_force_d[3 * l1 + 2];
+          const double x2 = pair_force_d[3 * l2], y2 = pair_force_d[3 * l2 + 1], z2 = pair_force_d[3 * l2 + 2];
+          const double x3 = pair_force_d[3 * l3], y3 = pair_force_d[3 * l3 + 1], z3 = pair_force_d[3 * l3 + 2];
+          fx += x0;
+          fx += x1;
+          fx += x2;
+          fx += x3;
+          fy += y0;
+          fy += y1;
+          fy += y2;
+          fy += y3;
+          fz += z0;
+          fz += z1;
+          fz += z2;
+          fz += z3;
+        }
+        for (; r < k; r++) {
+          const int l = o[r];
           fx += pair_force_d[3 * l];
           fy += pair_force_d[3 * l + 1];
           fz += pair_force_d[3 * l + 2];
@@ -247,6 +226,5 @@ void gpu_pair_scatter_reduce(int n_pairs, int n_sites, const int* j2_index_d, co
   gpuErrchk(hipFreeAsync(bucket, stream[0]));
   gpuErrchk(hipFreeAsync(cursor, stream[0]));
   gpuErrchk(hipFreeAsync(begin, stream[0]));
-  gpuErrchk(hipFreeAsync(chunk_sum, stream[0]));
   gpuErrchk(hipFreeAsync(counts, stream[0]));
 }
