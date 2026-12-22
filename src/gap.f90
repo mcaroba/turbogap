@@ -109,7 +109,7 @@ contains
         n_neigh, neighbors_list, xyz, do_forces, do_timing, &
         energies, forces, virial, solo_time_soap, soap_d, &
         soap_der_d, n_neigh_d,&
-        & n_pairs, xyz_dev)
+        & n_pairs, xyz_dev, neighbors_list_dev)
       !   soap(1:n_soap, 1:n_sites)
 
       !use mpi
@@ -197,6 +197,9 @@ contains
       type(c_ptr) :: xyz_d
 !     xyz already on the device, the caller's: not uploaded here and not freed
       type(c_ptr), intent(in), optional :: xyz_dev
+!     The batch's neighbours list already on the device (a batch built there);
+!     neighbors_list is then not read. The caller keeps and frees it.
+      type(c_ptr), intent(in), optional :: neighbors_list_dev
       type(c_ptr) :: neighbors_list_d
       type(c_ptr) :: forces_d
       real(dp), intent(inout) :: solo_time_soap
@@ -304,14 +307,18 @@ contains
          st_n_pairs = n_pairs*sizeof(n_pairs)
          call gpu_malloc_async(l_index_d, st_n_pairs, gpu_stream)
          call gpu_malloc_async(j2_index_d, st_n_pairs, gpu_stream)
-         call gpu_malloc_async(neighbors_list_d, st_n_pairs, gpu_stream)
-         call cpy_htod(c_loc(neighbors_list), neighbors_list_d, st_n_pairs, gpu_stream)
+         if (present(neighbors_list_dev)) then
+            neighbors_list_d = neighbors_list_dev
+         else
+            call gpu_malloc_async(neighbors_list_d, st_n_pairs, gpu_stream)
+            call cpy_htod(c_loc(neighbors_list), neighbors_list_d, st_n_pairs, gpu_stream)
+         end if
          st_neigh = (n_sites + 1)*sizeof(n_pairs)
          call gpu_malloc_async(pair_start_d, st_neigh, gpu_stream)
          call cpy_htod(c_loc(pair_start), pair_start_d, st_neigh, gpu_stream)
          call gpu_pair_indices(n_sites, n_sites0, pair_start_d, neighbors_list_d, l_index_d, j2_index_d, gpu_stream)
          call gpu_free_async(pair_start_d, gpu_stream)
-         call gpu_free_async(neighbors_list_d, gpu_stream)
+         if (.not. present(neighbors_list_dev)) call gpu_free_async(neighbors_list_d, gpu_stream)
 
          virial = 0.d0
          forces = 0.d0

@@ -40,6 +40,7 @@ module gap_backend
    public :: gap_backend_init
    public :: gap_backend_begin
    public :: gap_backend_end
+   public :: gap_backend_pair_data
    public :: add_2b_contribution
    public :: add_core_pot_contribution
    public :: add_3b_contribution
@@ -74,6 +75,9 @@ module gap_backend
    integer, save :: calls_seen = -1
 !   Cleared for the rest of the run by a failed check.
    logical, save :: device_geometry_ok = .true.
+!   Between gap_backend_begin and gap_backend_end: the device holds this
+!   evaluation's list and geometry (gap_backend_pair_data).
+   logical, save :: pairs_ready = .false.
 
 contains
 
@@ -219,7 +223,26 @@ contains
          end if
       end if
 
+      pairs_ready = .true.
+
    end subroutine gap_backend_begin
+
+!   gap_backend_begin's device copies of the whole list for a batch built on the
+!   device; ready is false outside gap_backend_begin ... gap_backend_end.
+   subroutine gap_backend_pair_data(ready, n_neigh_dp, neighbors_list_dp, rjs_dp, xyz_dp)
+      implicit none
+      logical, intent(out) :: ready
+      type(c_ptr), intent(out) :: n_neigh_dp
+      type(c_ptr), intent(out) :: neighbors_list_dp
+      type(c_ptr), intent(out) :: rjs_dp
+      type(c_ptr), intent(out) :: xyz_dp
+
+      ready = pairs_ready
+      n_neigh_dp = n_neigh_d
+      neighbors_list_dp = neighbors_list_d
+      rjs_dp = rjs_d
+      xyz_dp = xyz_d
+   end subroutine gap_backend_pair_data
 
 !   buf made to hold need bytes if it does not; grown says its contents are lost.
    subroutine keep_room(buf, cap, need, grown)
@@ -243,6 +266,7 @@ contains
       call gpu_free_async(species_d, gpu_stream)
       call gpu_free_async(n_neigh_d, gpu_stream)
 !   neighbor_species_d, neighbors_list_d, rjs_d and xyz_d stay for the next one.
+      pairs_ready = .false.
 
    end subroutine gap_backend_end
 

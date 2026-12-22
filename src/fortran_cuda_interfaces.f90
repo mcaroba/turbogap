@@ -746,6 +746,46 @@ MODULE F_B_C
          logical(c_bool), value :: do_derivatives
       end subroutine
 
+      subroutine gpu_soap_batch_build(n_neigh_d, neighbors_list_d, rjs_d, xyz_d, sp_sc_d, mult_sc_d, max_mult, &
+                                      ib, ie, jb, n_pairs_in, n_total, central_species, rcut_max, n_species, &
+                                      n_sites_out, n_pairs_out, n_all_out, gpu_stream) bind(C, name="gpu_soap_batch_build")
+         use iso_c_binding
+         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: xyz_d
+         type(c_ptr), value :: sp_sc_d
+         type(c_ptr), value :: mult_sc_d
+         integer(c_int), value :: max_mult
+         integer(c_int), value :: ib
+         integer(c_int), value :: ie
+         integer(c_int), value :: jb
+         integer(c_int), value :: n_pairs_in
+         integer(c_int), value :: n_total
+         integer(c_int), value :: central_species
+         real(c_double), value :: rcut_max
+         integer(c_int), value :: n_species
+         integer(c_int) :: n_sites_out
+         integer(c_int) :: n_pairs_out
+         integer(c_int) :: n_all_out
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_soap_batch_take(rjs_b, xyz_b, mask_b, nl_b, i2o_pairs_b, n_neigh_h, species_h, species_mult_h, &
+                                     in_to_out_site_h, gpu_stream) bind(C, name="gpu_soap_batch_take")
+         use iso_c_binding
+         type(c_ptr) :: rjs_b
+         type(c_ptr) :: xyz_b
+         type(c_ptr) :: mask_b
+         type(c_ptr) :: nl_b
+         type(c_ptr), value :: i2o_pairs_b
+         type(c_ptr), value :: n_neigh_h
+         type(c_ptr), value :: species_h
+         type(c_ptr), value :: species_mult_h
+         type(c_ptr), value :: in_to_out_site_h
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
       subroutine gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, lx, ly, lz, rjs_d, xyz_d, &
                                    check, mismatch_d, gpu_stream) bind(C, name="gpu_pair_geometry")
          use iso_c_binding

@@ -115,7 +115,6 @@ contains
       type(neighbors_t), pointer :: tnl
       integer, allocatable :: term_pair(:)
       integer :: tj_end
-      logical :: pair_terms
       character*1024 :: filename
       character*1024 :: temp_string
       real(dp), allocatable :: be_all(:)
@@ -160,6 +159,15 @@ contains
          gnl => nl
          gj_end = dom%j_end
          allocate (gap_pair(0))
+      end if
+
+!     The GAP list and this evaluation's pair geometry on the device, for SOAP
+!     and then 2b, core_pot and 3b (gap_backend; empty on the CPU).
+      if (params%do_prediction) then
+         call time_start(time%gap)
+         call gap_backend_begin(params, gnl%rjs, gnl%xyz, gnl%n_neigh, state%species, gnl%neighbor_species, &
+                                gnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, gj_end, state%positions)
+         call time_end(time%gap)
       end if
 
       call compute_soap(res, state, gnl, gj_end, gap_pair, dom, model, params, loop, comm, time)
@@ -340,11 +348,6 @@ contains
          !       names from src/gap_backend_gpu.f90 and the Makefile picks one.
          call time_start(time%gap)
 
-         pair_terms = model%n_distance_2b > 0 .or. model%n_core_pot > 0 .or. model%n_angle_3b > 0
-         if (pair_terms) call gap_backend_begin(params, gnl%rjs, gnl%xyz, gnl%n_neigh, state%species, &
-                                                gnl%neighbor_species, gnl%neighbors_list, dom%i_beg, dom%i_end, &
-                                                dom%j_beg, gj_end, state%positions)
-
          if (model%n_distance_2b > 0) then
             call term_list(twob_cutoff())
             call add_2b_contribution(model%n_distance_2b, model%distance_2b_hypers, &
@@ -372,7 +375,7 @@ contains
                                      res%forces, res%energies_3b, res%forces_3b, res%virial_3b, time)
          end if
 
-         if (pair_terms) call gap_backend_end()
+         call gap_backend_end()
 
          call time_end(time%gap)
          !       Communicate all energies and forces here for all

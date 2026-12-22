@@ -33,7 +33,7 @@
 module turbogap_soap
 
    use kinds, only: dp
-   use types, only: input_parameters
+   use types, only: input_parameters, soap_turbo
    use timing, only: times_t, time_start, time_end, get_time
    use neighbors, only: get_number_of_atom_pairs
    use gap, only: soap_backend_begin, soap_backend_end
@@ -49,15 +49,25 @@ module turbogap_soap
 #endif
 #ifdef _GPU
    use iso_c_binding
-   use F_B_C, only: gpu_malloc_async, cpy_htod, gpu_free_async
-   use neighbors, only: get_number_of_atom_pairs_batches
+   use F_B_C, only: gpu_malloc_async, cpy_htod, gpu_free_async, cpy_dtoh, gpu_stream_sync, gpu_soap_batch_build, &
+                    gpu_soap_batch_take
+   use neighbors, only: get_number_of_atom_pairs_batches, geometry_generation
    use gpu_context, only: gpu_stream
-   use soap_turbo_desc, only: get_species_supercell
+   use soap_turbo_desc, only: get_species_supercell, soap_dumps_on
    use gap_interface, only: soap_batch_t, prepare_gap_soap_batch
+   use gap_backend, only: gap_backend_pair_data
 !$ use omp_lib, only: omp_get_thread_num, omp_get_max_threads
 #endif
 
    implicit none
+
+#ifdef _GPU
+!  Batches built on the device (gpu_soap_batch_build). A descriptor's first after
+!  each rebuild is also made on the host and compared; a difference returns them
+!  to the host for the run. batch_checked(i): the generation i was checked at.
+   logical, save :: device_batches_ok = .true.
+   integer, allocatable, save :: batch_checked(:)
+#endif
 
    private
    public :: compute_soap
@@ -119,14 +129,23 @@ contains
       integer :: n_sparse
       integer :: dim
       integer :: n_sp
-      integer, allocatable :: species_supercell(:, :)
-      integer, allocatable :: species_multiplicity_supercell(:)
+      integer, allocatable, target :: species_supercell(:, :)
+      integer, allocatable, target :: species_multiplicity_supercell(:)
 !     batch_done(j) = 1 once a worker has prepared batches(j).
       type(soap_batch_t), allocatable :: batches(:)
       integer, allocatable :: batch_done(:)
       integer :: next_batch
       integer :: n_workers
       integer :: done_flag
+!     Device-built batches (see device_batches_ok)
+      logical :: use_dev
+      logical :: dl_ready
+      type(c_ptr) :: dl_n_neigh_d
+      type(c_ptr) :: dl_nl_d
+      type(c_ptr) :: dl_rjs_d
+      type(c_ptr) :: dl_xyz_d
+      type(c_ptr) :: sp_sc_d
+      type(c_ptr) :: mult_sc_d
       logical, allocatable :: soap_central(:)
       integer, save :: n_split_reported = 0
       real(dp) :: soap_need_gb
@@ -256,8 +275,26 @@ contains
          call get_species_supercell(model%soap_turbo_hypers(i)%species_types, state%xyz_species_supercell, &
                                     model%soap_turbo_hypers(i)%n_species, species_supercell, &
                                     species_multiplicity_supercell)
-!        which_atom rebuilds the multiplicities as it goes, so it cannot share them.
-         overlap = params%all_atoms .and. size(i_beg_list) > 1
+!        On the device only where nothing per pair is read on the host after
+!        (no debug dumps, local-property gradients, dipoles or derivatives).
+         if (.not. allocated(batch_checked)) then
+            allocate (batch_checked(1:model%n_soap_turbo))
+            batch_checked = -1
+         end if
+         call gap_backend_pair_data(dl_ready, dl_n_neigh_d, dl_nl_d, dl_rjs_d, dl_xyz_d)
+    use_dev = device_batches_ok .and. .not. soap_dumps_on() .and. dl_ready .and. params%all_atoms .and. params%do_prediction .and. &
+                   .not. params%write_derivatives .and. .not. model%soap_turbo_hypers(i)%is_dipole_model .and. &
+                   .not. lp_gradients(model%soap_turbo_hypers(i))
+         if (use_dev) then
+            call gpu_malloc_async(sp_sc_d, int(size(species_supercell), c_size_t)*c_int, gpu_stream)
+            call cpy_htod(c_loc(species_supercell), sp_sc_d, int(size(species_supercell), c_size_t)*c_int, gpu_stream)
+            call gpu_malloc_async(mult_sc_d, int(size(species_multiplicity_supercell), c_size_t)*c_int, gpu_stream)
+            call cpy_htod(c_loc(species_multiplicity_supercell), mult_sc_d, &
+                          int(size(species_multiplicity_supercell), c_size_t)*c_int, gpu_stream)
+         end if
+!        which_atom rebuilds the multiplicities as it goes, so it cannot share
+!        them; device batches need no host preparation.
+         overlap = params%all_atoms .and. size(i_beg_list) > 1 .and. .not. use_dev
 !        Thread 0 holds the device and MPI and runs the batches in order while
 !        the other threads prepare batches 2 onwards.
          allocate (batches(1:size(i_beg_list)), batch_done(1:size(i_beg_list)))
@@ -330,6 +367,7 @@ contains
                   end do
 !$omp flush
                end if
+               if (use_dev .and. device_batches_ok) call device_batch(j, batches(j))
                call get_gap_soap( &
                   n_sparse, state%n_sites, this_n_sites_mpi, nl%n_neigh(this_i_beg:this_i_end), &
                   nl%neighbors_list(this_j_beg:this_j_end), model%soap_turbo_hypers(i)%n_species, &
@@ -469,6 +507,10 @@ contains
 
          call get_time(time%soap_solo(2))
          deallocate (species_supercell, species_multiplicity_supercell)
+         if (use_dev) then
+            call gpu_free_async(sp_sc_d, gpu_stream)
+            call gpu_free_async(mult_sc_d, gpu_stream)
+         end if
 #endif
          deallocate (i_beg_list, i_end_list, j_beg_list, j_end_list)
 #ifdef _GPU
@@ -591,6 +633,108 @@ contains
             batch_done(jb) = 1
          end do
       end subroutine prepare_worker
+
+!     Whether get_gap_soap forms local-property gradients for this
+!     descriptor: they are copied out pair by pair through in_to_out_pairs.
+      logical function lp_gradients(h)
+         type(soap_turbo), intent(in) :: h
+         lp_gradients = .false.
+         if (.not. h%has_local_properties .or. .not. params%do_derivatives) return
+         lp_gradients = any(h%local_property_models(1:h%n_local_properties)%do_derivatives)
+      end function lp_gradients
+
+!     Batch jb built on the device into b; unchecked since the last rebuild, it
+!     is made on the host too, and a difference keeps the host's for the run.
+      subroutine device_batch(jb, b)
+         integer, intent(in) :: jb
+         type(soap_batch_t), intent(inout), target :: b
+         type(soap_batch_t), target :: h
+         integer :: i_beg
+         integer :: i_end
+         integer :: j_beg
+         integer :: j_end
+         integer :: max_mult
+         integer(c_int) :: c_ns
+         integer(c_int) :: c_np
+         integer(c_int) :: c_na
+
+         i_beg = dom%i_beg - 1 + i_beg_list(jb)
+         i_end = dom%i_beg - 1 + i_end_list(jb)
+         j_beg = dom%j_beg - 1 + j_beg_list(jb)
+         j_end = dom%j_beg - 1 + j_end_list(jb)
+         max_mult = size(species_supercell, 1)
+         call gpu_soap_batch_build(dl_n_neigh_d, dl_nl_d, dl_rjs_d, dl_xyz_d, sp_sc_d, mult_sc_d, max_mult, &
+                                   i_beg, i_end, j_beg, j_end - j_beg + 1, state%n_sites, &
+                                   model%soap_turbo_hypers(i)%central_species, &
+                                   maxval(model%soap_turbo_hypers(i)%rcut_hard), &
+                                   model%soap_turbo_hypers(i)%n_species, c_ns, c_np, c_na, gpu_stream)
+         b%n_sites = c_ns
+         b%n_atom_pairs = c_np
+         b%n_all_sites = c_na
+         b%max_species_multiplicity = max_mult
+         b%n_sites_supercell = size(state%xyz_species_supercell)
+         allocate (b%n_neigh(1:c_ns), b%species(1:max_mult, 1:c_ns), b%species_multiplicity(1:c_ns))
+         allocate (b%in_to_out_site(1:c_na))
+!        What get_gap_soap would otherwise read per pair on the host, empty.
+         allocate (b%neighbors_list(1:0), b%rjs(1:0), b%thetas(1:0), b%phis(1:0), b%xyz(1:3, 1:0))
+         allocate (b%mask(1:0, 1:model%soap_turbo_hypers(i)%n_species), b%mask0(1:0, 1:0))
+         allocate (b%in_to_out_pairs(1:0), b%out_to_in_site(1:0), b%is_atom_seen(1:0))
+         allocate (b%species0(1:max_mult, 1:0), b%species_multiplicity0(1:0))
+         if (c_ns > 0 .and. c_np > 0) then
+            call gpu_soap_batch_take(b%rjs_d, b%xyz_d, b%mask_d, b%nl_d, c_null_ptr, c_loc(b%n_neigh), &
+                                     c_loc(b%species), c_loc(b%species_multiplicity), c_loc(b%in_to_out_site), &
+                                     gpu_stream)
+         end if
+         b%on_device = .true.
+         b%ready = .true.
+
+         if (batch_checked(i) == geometry_generation) return
+         call prepare_batch(jb, h)
+         if (same_batch(b, h)) then
+            batch_checked(i) = geometry_generation
+            return
+         end if
+         if (comm%rank == 0) write (*, '(A,I0,A)') ' <<<< GPU >>>> SOAP batch built on the device differs from '// &
+            'the host''s (descriptor ', i, '); preparing batches on the host from now on'
+         device_batches_ok = .false.
+         if (c_associated(b%rjs_d)) call gpu_free_async(b%rjs_d, gpu_stream)
+         if (c_associated(b%xyz_d)) call gpu_free_async(b%xyz_d, gpu_stream)
+         if (c_associated(b%mask_d)) call gpu_free_async(b%mask_d, gpu_stream)
+         if (c_associated(b%nl_d)) call gpu_free_async(b%nl_d, gpu_stream)
+         b = h
+      end subroutine device_batch
+
+!     The device batch bd against the host's bh, bit for bit.
+      logical function same_batch(bd, bh) result(same)
+         type(soap_batch_t), intent(in) :: bd
+         type(soap_batch_t), intent(in) :: bh
+         real(dp), allocatable, target :: r(:)
+         real(dp), allocatable, target :: x(:, :)
+         integer(c_int8_t), allocatable, target :: m(:, :)
+         integer, allocatable, target :: nlist(:)
+         integer :: np
+         integer :: ns
+
+         same = bd%n_sites == bh%n_sites .and. bd%n_atom_pairs == bh%n_atom_pairs .and. &
+                bd%n_all_sites == bh%n_all_sites
+         if (.not. same) return
+         ns = bh%n_sites
+         np = bh%n_atom_pairs
+         if (ns == 0) return
+         same = all(bd%n_neigh == bh%n_neigh) .and. all(bd%species == bh%species) .and. &
+                all(bd%species_multiplicity == bh%species_multiplicity) .and. &
+                all(bd%in_to_out_site == bh%in_to_out_site)
+         if (.not. same .or. np == 0) return
+         allocate (r(1:np), x(1:3, 1:np), m(1:np, 1:size(bh%mask, 2)), nlist(1:np))
+         call cpy_dtoh(bd%rjs_d, c_loc(r), int(np, c_size_t)*c_double, gpu_stream)
+         call cpy_dtoh(bd%xyz_d, c_loc(x), int(3*np, c_size_t)*c_double, gpu_stream)
+         call cpy_dtoh(bd%mask_d, c_loc(m), int(size(m), c_size_t), gpu_stream)
+         call cpy_dtoh(bd%nl_d, c_loc(nlist), int(np, c_size_t)*c_int, gpu_stream)
+         call gpu_stream_sync(gpu_stream)
+         same = all(transfer(r, 1_c_int64_t, np) == transfer(bh%rjs, 1_c_int64_t, np)) .and. &
+                all(transfer(x, 1_c_int64_t, 3*np) == transfer(bh%xyz, 1_c_int64_t, 3*np)) .and. &
+                all((m /= 0) .eqv. bh%mask) .and. all(nlist == bh%neighbors_list)
+      end function same_batch
 #endif
    end subroutine compute_soap
 

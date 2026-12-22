@@ -69,6 +69,13 @@ module gap_interface
       logical, allocatable :: is_atom_seen(:)
       logical, allocatable :: mask(:, :)
       logical, allocatable :: mask0(:, :)
+!     Built on the device: per-pair data in these buffers (mask as bool), the host
+!     arrays empty. get_soap frees rjs_d and mask_d; xyz_d and nl_d are freed here.
+      logical :: on_device = .false.
+      type(c_ptr) :: rjs_d = c_null_ptr
+      type(c_ptr) :: xyz_d = c_null_ptr
+      type(c_ptr) :: mask_d = c_null_ptr
+      type(c_ptr) :: nl_d = c_null_ptr
    end type soap_batch_t
 
 contains
@@ -230,6 +237,11 @@ contains
 !     The batch's pair vectors on the device, for get_soap and the forces
       type(c_ptr) :: xyz_d
       integer(c_size_t) :: st_xyz
+!     A batch built on the device (soap_batch_t%on_device)
+      logical :: on_device
+      type(c_ptr) :: b_rjs_d
+      type(c_ptr) :: b_mask_d
+      type(c_ptr) :: b_nl_d
 
       type(c_ptr), intent(inout) :: W_d
       type(c_ptr), intent(inout) :: S_d
@@ -302,11 +314,26 @@ contains
 
 !        Once per batch: get_soap takes the angles' sines and cosines from the
 !        pair vectors, and the forces take the virial from the same copy.
-         st_xyz = 3*n_atom_pairs*sizeof(xyz(1, 1))
-         call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
-         call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         if (on_device) then
+            st_xyz = 3*n_atom_pairs*sizeof(1.d0)
+         else
+            st_xyz = 3*n_atom_pairs*sizeof(xyz(1, 1))
+            call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
+            call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         end if
 
-         if (n_sites > 0) then
+         if (n_sites > 0 .and. on_device) then
+            call get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
+                 thetas, phis, alpha_max_d, alpha_max, l_max, rcut_hard_d, rcut_hard, rcut_soft_d, nf_d, global_scaling_d, &
+                 atom_sigma_r_d, atom_sigma_r, atom_sigma_r_scaling_d, atom_sigma_t_d, atom_sigma_t_scaling_d, &
+                 amplitude_scaling_d, radial_enhancement, central_weight_d, central_weight, basis, scaling_mode, do_timing, &
+                 do_derivatives, compress_soap, compress_soap_indices, soap,&
+                 & soap_cart_der, time_get_soap, soap_d, &
+                 & soap_cart_der_d, n_neigh_d, W_d, S_d, multiplicity_array_d,&
+                 & st_W_d, st_S_d, st_multiplicity_array_d,&
+                 & recompute_basis, &
+                 & cublas_handle, gpu_stream, contract, xyz_d, rjs_dev=b_rjs_d, mask_dev=b_mask_d)
+         else if (n_sites > 0) then
             call get_soap(n_sites, n_neigh, n_species, species, species_multiplicity, n_atom_pairs, mask, rjs, &
                  thetas, phis, alpha_max_d, alpha_max, l_max, rcut_hard_d, rcut_hard, rcut_soft_d, nf_d, global_scaling_d, &
                  atom_sigma_r_d, atom_sigma_r, atom_sigma_r_scaling_d, atom_sigma_t_d, atom_sigma_t_scaling_d, &
@@ -355,7 +382,13 @@ contains
                allocate (forces(1:3, 1:n_all_sites))
                forces = 0.d0
             end if
-            if (n_sites > 0) then
+            if (n_sites > 0 .and. on_device) then
+               call get_soap_energy_and_forces(n_sparse, soap, soap_cart_der, delta, zeta, 0.d0, &
+                                               n_neigh, neighbors_list, xyz, do_forces, do_timing, &
+                                               energies, forces, virial, solo_time_soap, &
+                                               soap_d, soap_cart_der_d, n_neigh_d, n_pairs, xyz_d, b_nl_d)
+               l_index_d = soap_l_index_d()
+            else if (n_sites > 0) then
                call get_soap_energy_and_forces(n_sparse, soap, soap_cart_der, delta, zeta, 0.d0, &
                                                n_neigh, neighbors_list, xyz, do_forces, do_timing, &
                                                energies, forces, virial, solo_time_soap, &
@@ -448,6 +481,7 @@ contains
          if (contract) call gpu_soap_expansion_release(gpu_stream)
          call gpu_free_async(soap_d, gpu_stream)
          call gpu_free_async(xyz_d, gpu_stream)
+         if (on_device) call gpu_free_async(b_nl_d, gpu_stream)
          if (c_associated(soap_cart_der_d)) call gpu_free_async(soap_cart_der_d, gpu_stream)
 
          if (.not. write_soap) deallocate (soap)
@@ -516,6 +550,16 @@ contains
          call move_alloc(b%is_atom_seen, is_atom_seen)
          call move_alloc(b%mask, mask)
          call move_alloc(b%mask0, mask0)
+         on_device = b%on_device
+         xyz_d = b%xyz_d
+         b_rjs_d = b%rjs_d
+         b_mask_d = b%mask_d
+         b_nl_d = b%nl_d
+         b%on_device = .false.
+         b%rjs_d = c_null_ptr
+         b%xyz_d = c_null_ptr
+         b%mask_d = c_null_ptr
+         b%nl_d = c_null_ptr
          b%ready = .false.
       end subroutine take_batch
 

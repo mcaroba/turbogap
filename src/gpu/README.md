@@ -56,6 +56,9 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   `gpu_soap_pair_contract` (`gpu_get_exp_coeff_contract`) only the
   coefficients and a small per-pair record are formed; the contraction forms
   the derivatives from the coefficients themselves.
+- `gap_soap_batch.cu` — a SOAP batch built from the neighbour list the device
+  keeps, array for array as `prepare_gap_soap_batch` builds it on the host;
+  `compute_soap` checks the first batch of each list against the host's.
 - `gap_soap_descriptor.cu` — the power spectrum from `cnk`, its normalisation,
   the radial/azimuthal/polar derivatives and their conversion to Cartesian, and
   the transposes those need. Also `gpu_soap_pair_contract`, which forces and
