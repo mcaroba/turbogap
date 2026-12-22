@@ -334,6 +334,13 @@ contains
       real(dp) :: vol
       integer, allocatable :: head(:)
       integer, allocatable :: this_list(:)
+!     The orthorhombic search's cells, counting-sorted: cell c holds the sites
+!     cell_atoms(cell_start(c):cell_start(c+1)-1) ascending, cell_pos their positions.
+      integer, allocatable :: cell_of(:)
+      integer, allocatable :: cell_start(:)
+      integer, allocatable :: cell_atoms(:)
+      real(dp), allocatable :: cell_pos(:, :)
+      integer :: p_cell
 !     One column per site, holding that site's neighbours until the offsets
 !     exist. The search has to finish before the count is known, and a column
 !     of its own is what lets a site run without a counter shared with the
@@ -370,6 +377,7 @@ contains
       logical :: is_box_square
 !     Orthorhombic minimum image inline, with these cell lengths.
       logical :: inline_box
+      logical :: keep_angles
       real(dp) :: box_l(1:3)
       real(dp) :: t
 !     A candidate rejected on one axis.
@@ -478,20 +486,40 @@ contains
          mx = int(a_box(1)/rcut_max)
          my = int(b_box(2)/rcut_max)
          mz = int(c_box(3)/rcut_max)
-         allocate (head(1:mx*my*mz))
-         head = 0
-         allocate (this_list(1:n_sites))
+!        The cells as contiguous runs, not linked lists. Each is walked from its
+!        highest index down, the old head-insertion order, so every site's
+!        neighbours keep their order.
+         allocate (cell_of(1:max(n_sites, 1)))
+         !$omp parallel do default(shared) schedule(static) private(i, dist, d, i_shift)
          do i = 1, n_sites
             call get_distance([a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0], positions(1:3, i), &
                               a_box(1:3), b_box(1:3), c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
 !       This is the position within the supercell, we must make sure it really is within the supercell
             dist = dist + [a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0]
-            j = 1 + modulo(int(dist(1)/(a_box(1) + tol)*mx), mx) &
-                + modulo(int(dist(2)/(b_box(2) + tol)*my), my)*mx &
-                + modulo(int(dist(3)/(c_box(3) + tol)*mz), mz)*my*mx
-            this_list(i) = head(j)
-            head(j) = i
+            cell_of(i) = 1 + modulo(int(dist(1)/(a_box(1) + tol)*mx), mx) &
+                         + modulo(int(dist(2)/(b_box(2) + tol)*my), my)*mx &
+                         + modulo(int(dist(3)/(c_box(3) + tol)*mz), mz)*my*mx
          end do
+         !$omp end parallel do
+         allocate (cell_start(1:mx*my*mz + 1))
+         cell_start = 0
+         do i = 1, n_sites
+            cell_start(cell_of(i) + 1) = cell_start(cell_of(i) + 1) + 1
+         end do
+         cell_start(1) = 1
+         do j = 2, mx*my*mz + 1
+            cell_start(j) = cell_start(j) + cell_start(j - 1)
+         end do
+         allocate (cell_atoms(1:max(n_sites, 1)))
+         allocate (cell_pos(1:3, 1:max(n_sites, 1)))
+         allocate (head(1:mx*my*mz))
+         head = cell_start(1:mx*my*mz)
+         do i = 1, n_sites
+            cell_atoms(head(cell_of(i))) = i
+            cell_pos(1:3, head(cell_of(i))) = positions(1:3, i)
+            head(cell_of(i)) = head(cell_of(i)) + 1
+         end do
+         deallocate (head, cell_of)
 !        One traversal, each site into its own column. The offsets cannot be
 !        known before the search -- that is what the second pass used to be
 !        for -- so the columns are sized from the mean density and the search
@@ -502,7 +530,7 @@ contains
          do
             allocate (scratch(1:cap, i_lo:i_hi))
             !$omp parallel do default(shared) schedule(dynamic, 32) &
-            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far)
+            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far, p_cell)
             do i = 1, n_sites
                if (.not. do_list(i)) cycle
 !              We always count atom i as its own neighbor. This is useful when building the derivatives
@@ -529,8 +557,8 @@ contains
                         if (mx == 2 .and. i2 == 1 .and. i3 == 0) cycle
                         if (mx == 2 .and. i2 == 2 .and. i3 == 3) cycle
                         j = 1 + modulo(i3 - 1, mx) + modulo(j3 - 1, my)*mx + modulo(k3 - 1, mz)*mx*my
-                        k = head(j)
-                        do while (k /= 0)
+                        do p_cell = cell_start(j + 1) - 1, cell_start(j), -1
+                           k = cell_atoms(p_cell)
                            if (k /= i) then
 !                             The geometry loop's minimum image, a candidate dropped
 !                             once one axis has |t| >= rcut_max: sqrt(fl(t**2)) = |t|,
@@ -539,7 +567,7 @@ contains
                                  far = .false.
                                  d = 0.d0
                                  do m = 1, 3
-                                    t = positions(m, k) - positions(m, i)
+                                    t = cell_pos(m, p_cell) - positions(m, i)
                                     if (dabs(t) < box_l(m)) then
                                        if (t <= 0.d0) t = t + box_l(m)
                                     else
@@ -566,7 +594,6 @@ contains
                                  if (nn <= cap) scratch(nn, i) = k
                               end if
                            end if
-                           k = this_list(k)
                         end do
                      end do
                   end do
@@ -580,7 +607,7 @@ contains
             cap = maxval(n_neigh) + NEIGHBOR_CAP_SLACK
             deallocate (scratch)
          end do
-         deallocate (head, this_list)
+         deallocate (cell_start, cell_atoms, cell_pos)
 !   The same cell list for every other cell: any lattice with a non-zero
 !   off-diagonal component, and any cell smaller than the cutoff sphere. What
 !   this replaces tested every site against every supercell position, twice per
@@ -739,6 +766,8 @@ contains
 !   Orthorhombic cells take get_distance's minimum image inline, the same
 !   operations in the same order (its cell tests passed in is_box_square).
 !   neighbor_species is written on a rebuild only: it is unchanged between them.
+!   So are the angles when rcut_theta <= 0: all zero, written on the rebuild.
+      keep_angles = (.not. rebuild_neighbors_list) .and. rcut_theta <= 0.d0
       !$omp parallel do default(shared) schedule(static) &
       !$omp private(i, j, k, k2, dist, d, i_shift, m, t)
       do i = 1, n_sites
@@ -750,8 +779,10 @@ contains
                if (k == 1) then
                   rjs(k2) = 0.d0
                   xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
-                  thetas(k2) = 0.d0
-                  phis(k2) = 0.d0
+                  if (.not. keep_angles) then
+                     thetas(k2) = 0.d0
+                     phis(k2) = 0.d0
+                  end if
                   if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(i)
                else
                   if (inline_box) then
@@ -774,7 +805,9 @@ contains
                   end if
                   rjs(k2) = d
                   xyz(1:3, k2) = dist
-                  if (d > rcut_theta) then
+                  if (keep_angles) then
+                     continue
+                  else if (d > rcut_theta) then
                      thetas(k2) = 0.d0
                      phis(k2) = 0.d0
 !           Avoid numerical artifacts
