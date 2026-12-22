@@ -133,6 +133,7 @@ contains
 
       if (params%do_prediction) then
          !       Assign the e0 to each atom according to its species
+         !$omp parallel do default(shared) schedule(static) private(i, j)
          do i = dom%i_beg, dom%i_end
             do j = 1, model%n_species
                if (state%xyz_species(i) == params%species_types(j)) then
@@ -140,6 +141,7 @@ contains
                end if
             end do
          end do
+         !$omp end parallel do
       end if
       !     Collect all energies
       call domain_complete_e0(dom, comm, res, state, time)
@@ -379,8 +381,13 @@ contains
          call domain_complete_contributions(dom, comm, res, state, params, model, perform, time)
 
          !       Add up all the energy terms
-         res%energies = res%energies + res%energies_soap + res%energies_2b +&
-              & res%energies_3b + res%energies_core_pot + res%energies_vdw + res%energies_estat !+energies_lp
+!        Per site, on every thread: the same sum for each site, left to right.
+         !$omp parallel do default(shared) schedule(static) private(i)
+         do i = 1, size(res%energies)
+            res%energies(i) = res%energies(i) + res%energies_soap(i) + res%energies_2b(i) + &
+                              res%energies_3b(i) + res%energies_core_pot(i) + res%energies_vdw(i) + res%energies_estat(i)
+         end do
+         !$omp end parallel do
 
          if (model%valid_xps) res%energies_exp = res%energies_exp + res%energies_lp
          if (perform%pdf) res%energies_exp = res%energies_exp + res%energies_pdf

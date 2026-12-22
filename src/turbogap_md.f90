@@ -937,9 +937,11 @@ contains
          call comm_sum_all(comm, momentum(k))
       end do
       call comm_sum_all(comm, total_mass)
+      !$omp parallel do default(shared) schedule(static) private(i)
       do i = 1, n
          state%velocities(1:3, i) = state%velocities(1:3, i) - momentum/total_mass
       end do
+      !$omp end parallel do
       e_cm_removed = e_cm_removed - kinetic_energy(comm, state, n) + ek_pre
 
       call velocity_verlet(state%positions(1:3, 1:n), state%positions_prev(1:3, 1:n), state%velocities(1:3, 1:n), &
@@ -990,9 +992,11 @@ contains
       b = state%b_box/dfloat(state%indices(2))
       c = state%c_box/dfloat(state%indices(3))
 
-!     Thermostat, bracketed for the energy ledger as compute_md does.
+!     Thermostat, bracketed for the energy ledger as compute_md does. The
+!     velocities are those E_kinetic was summed over; without a thermostat
+!     neither sum is taken again.
       if (loop%md_istep == 0) e_thermo_work = 0.d0
-      ek_pre = kinetic_energy(comm, state, n)
+      ek_pre = dyn%E_kinetic
       if (params%thermostat == "berendsen") then
          call get_target_temp(params%t_beg, params%t_end, loop%md_istep, params%md_nsteps, params%n_t_hold, &
                               params%t_hold, dyn%target_temp)
@@ -1009,7 +1013,8 @@ contains
          call comm_bcast(comm, f)
          state%velocities(1:3, 1:n) = state%velocities(1:3, 1:n)*f
       end if
-      e_thermo_work = e_thermo_work + kinetic_energy(comm, state, n) - ek_pre
+      if (params%thermostat == "berendsen" .or. params%thermostat == "bussi") &
+         e_thermo_work = e_thermo_work + kinetic_energy(comm, state, n) - ek_pre
 
 !     The skin test, over every atom: the two largest displacements anywhere.
       call skin_accumulate(state%positions(1:3, 1:n), state%positions_prev(1:3, 1:n), reshape([a, b, c], [3, 3]), &

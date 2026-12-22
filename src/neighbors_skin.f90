@@ -77,12 +77,14 @@ contains
          call turbogap_abort()
       end if
       call invert_cell(cell, cell_inv)
+      !$omp parallel do default(shared) schedule(static) private(i, dr, s)
       do i = 1, n
          dr(1:3) = positions(1:3, i) - positions_prev(1:3, i)
          s(1:3) = matmul(cell_inv, dr)
          s(1:3) = s(1:3) - dnint(s(1:3))
          positions_diff(1:3, i) = positions_diff(1:3, i) + matmul(cell, s)
       end do
+      !$omp end parallel do
 
    end subroutine skin_accumulate
 

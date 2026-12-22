@@ -249,6 +249,8 @@ contains
 
 !   velocities are given at t-dt (except for the first step, when they're given for t); compute for t
       if (.not. first_step) then
+!        Each atom on its own: on every thread.
+         !$omp parallel do default(shared) schedule(static) private(i, j)
          do i = 1, n_sites
 !        velocities(1:3, i) = velocities(1:3, i) + 0.5d0 * (forces(1:3, i) + forces_prev(1:3, i))/masses(i) * dt
             do j = 1, 3
@@ -259,10 +261,12 @@ contains
                end if
             end do
          end do
+         !$omp end parallel do
       end if
 !   positions are given at t; compute for t+dt
       positions_prev = positions
       forces_prev = forces
+      !$omp parallel do default(shared) schedule(static) private(i, j)
       do i = 1, n_sites
 !     positions(1:3, i) = positions(1:3, i) + velocities(1:3, i)*dt + 0.5d0*forces(1:3, i)/masses(i)*dt**2
          do j = 1, 3
@@ -271,6 +275,7 @@ contains
             end if
          end do
       end do
+      !$omp end parallel do
 
       dt_prev = dt        !! minimum modification for variable time-step situations
 
@@ -358,6 +363,17 @@ contains
 !                          - i_shift(1)*a_box(1:3) - i_shift(2)*b_box(1:3) - i_shift(3)*c_box(1:3)
 !    end do
 
+!     get_distance's orthorhombic branch inline, from the origin: the same bits.
+      if (dabs(a_box(2)) < 1.d-6 .and. dabs(a_box(3)) < 1.d-6 .and. dabs(b_box(1)) < 1.d-6 .and. &
+          dabs(b_box(3)) < 1.d-6 .and. dabs(c_box(1)) < 1.d-6 .and. dabs(c_box(2)) < 1.d-6) then
+         !$omp parallel do default(shared) schedule(static) private(i, i_shift)
+         do i = 1, Np
+            i_shift = floor([positions(1, i)/a_box(1), positions(2, i)/b_box(2), positions(3, i)/c_box(3)])
+            positions(1:3, i) = positions(1:3, i) - i_shift(1)*a_box(1:3) - i_shift(2)*b_box(1:3) - i_shift(3)*c_box(1:3)
+         end do
+         !$omp end parallel do
+         return
+      end if
       do i = 1, Np
          call get_distance([0.d0, 0.d0, 0.d0], positions(1:3, i), a_box(1:3), b_box(1:3), c_box(1:3), &
                            [.true., .true., .true.], dist, d, i_shift(1:3))
