@@ -432,6 +432,9 @@ contains
       real(dp) :: rcut_skip_sq
       real(dp) :: pos_i(1:3)
       logical :: keep_angles
+!     thetas and phis hold this list's zero angles; a device-only rebuild leaves
+!     them unwritten, for the next host geometry loop.
+      logical, save :: angles_written = .false.
       logical :: skip_geometry
       logical :: species_only
       logical :: dev_built
@@ -832,31 +835,29 @@ contains
 !   Orthorhombic cells take get_distance's minimum image inline, the same
 !   operations in the same order (its cell tests passed in is_box_square).
 !   neighbor_species is written on a rebuild only: it is unchanged between them.
-!   So are the angles when rcut_theta <= 0: all zero, written on the rebuild.
-      keep_angles = (.not. rebuild_neighbors_list) .and. rcut_theta <= 0.d0
-!   A rebuild with no device check due needs only the species and zero angles.
+!   So are the angles when rcut_theta <= 0: all zero, once written.
+      keep_angles = (.not. rebuild_neighbors_list) .and. rcut_theta <= 0.d0 .and. angles_written
+!   A device-only rebuild with no check due needs only the species.
       skip_geometry = geometry_device_only .and. .not. rebuild_neighbors_list
       species_only = geometry_device_only .and. rebuild_neighbors_list .and. rcut_theta <= 0.d0 .and. &
                      .not. geometry_check_due(geometry_generation + 1)
       if (species_only) then
-         !$omp parallel do default(shared) schedule(static) private(i, k, k2)
-         do i = 1, n_sites
-            if (do_list(i)) then
-               k2 = k2_start(i) - 1
-               do k = 1, n_neigh(i)
-                  k2 = k2 + 1
-                  thetas(k2) = 0.d0
-                  phis(k2) = 0.d0
-                  if (dev_built) cycle
-                  if (k == 1) then
-                     neighbor_species(k2) = species_supercell(i)
-                  else
+!        A list built on the device keeps its species there too.
+         if (.not. dev_built) then
+            !$omp parallel do default(shared) schedule(static) private(i, k, k2)
+            do i = 1, n_sites
+               if (do_list(i)) then
+                  k2 = k2_start(i)
+                  neighbor_species(k2) = species_supercell(i)
+                  do k = 2, n_neigh(i)
+                     k2 = k2 + 1
                      neighbor_species(k2) = species_supercell(neighbors_list(k2))
-                  end if
-               end do
-            end if
-         end do
-         !$omp end parallel do
+                  end do
+               end if
+            end do
+            !$omp end parallel do
+         end if
+         angles_written = .false.
          skip_geometry = .true.
       end if
       if (.not. skip_geometry) then
@@ -920,6 +921,7 @@ contains
             end if
          end do
          !$omp end parallel do
+         if (rcut_theta <= 0.d0) angles_written = .true.
       end if
       deallocate (k2_start)
 
