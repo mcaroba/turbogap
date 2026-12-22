@@ -581,7 +581,27 @@ contains
    real(dp), pointer :: Qs(:, :) => null()
    private :: alphas, Qs
 
+!  get_soap_energy_and_forces's kernels, kernels_der and Qss, megabytes each
+!  and needed several times a step: kept, only grown. Not used in parallel regions.
+   real(dp), allocatable, target :: kernels_buf(:)
+   real(dp), allocatable, target :: kernels_der_buf(:)
+   real(dp), allocatable, target :: Qss_buf(:)
+   private :: kernels_buf, kernels_der_buf, Qss_buf
+
 contains
+
+   subroutine grow_buffer(buf, n)
+!     Make buf hold at least n elements. The contents are not kept.
+      implicit none
+      real(dp), allocatable, intent(inout) :: buf(:)
+      integer, intent(in) :: n
+
+      if (allocated(buf)) then
+         if (size(buf) >= n) return
+         deallocate (buf)
+      end if
+      allocate (buf(1:n))
+   end subroutine grow_buffer
 
    subroutine soap_backend_begin(hypers)
 !     Point at one descriptor's sparse set. The GPU branch's version of this
@@ -599,6 +619,275 @@ contains
       nullify (alphas)
       nullify (Qs)
    end subroutine soap_backend_end
+
+   subroutine int_pow_array(x, n, y)
+!     x**n by libgcc's __powidf2 square-and-multiply, as gfortran forms it for
+!     a runtime n, bit for bit, but with the element loops inside so they vectorise.
+      implicit none
+      real(dp), intent(in), contiguous :: x(:)
+      integer, intent(in) :: n
+      real(dp), intent(out), contiguous :: y(:)
+      real(dp), allocatable :: t(:)
+      integer :: m
+      integer :: i
+      integer :: ns
+
+      ns = size(x)
+      m = abs(n)
+      if (iand(m, 1) == 1) then
+         y(1:ns) = x(1:ns)
+      else
+         y(1:ns) = 1.d0
+      end if
+      if (m > 1) then
+         allocate (t(1:ns))
+         t(1:ns) = x(1:ns)
+         do
+            m = m/2
+            if (m == 0) exit
+            do i = 1, ns
+               t(i) = t(i)*t(i)
+            end do
+            if (iand(m, 1) == 1) then
+               do i = 1, ns
+                  y(i) = y(i)*t(i)
+               end do
+            end if
+         end do
+         deallocate (t)
+      end if
+      if (n < 0) y(1:ns) = 1.d0/y(1:ns)
+   end subroutine int_pow_array
+
+   subroutine kernel_powers_rows(n_sites, n_sparse, n_der, i0, i1, zeta_int, kernels, alphas, &
+                                 do_der, scale_der, energies, kernels_der)
+!     soap_kernel_powers for rows i0..i1 and zeta_int <= 6, with int_pow_array's
+!     products written out (x**5 = x*((x*x)*(x*x))): the same bits, one loop over
+!     the rows per sparse point. s = 1 without scale_der; multiplying by it is exact.
+      implicit none
+      integer, intent(in) :: n_sites
+      integer, intent(in) :: n_sparse
+      integer, intent(in) :: n_der
+      integer, intent(in) :: i0
+      integer, intent(in) :: i1
+      integer, intent(in) :: zeta_int
+      real(dp), intent(in) :: kernels(1:n_sites, 1:n_sparse)
+      real(dp), intent(in) :: alphas(1:n_sparse)
+      logical, intent(in) :: do_der
+      logical, intent(in) :: scale_der
+      real(dp), intent(inout) :: energies(1:n_sites)
+      real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+      real(dp) :: a
+      real(dp) :: s
+      real(dp) :: x
+      real(dp) :: x2
+      real(dp) :: x4
+      integer :: i
+      integer :: l
+
+      energies(i0:i1) = 0.d0
+      do l = 1, n_sparse
+         a = alphas(l)
+         s = 1.d0
+         if (scale_der) s = a
+         select case (zeta_int)
+         case (1)
+            do i = i0, i1
+               energies(i) = energies(i) + kernels(i, l)*a
+            end do
+            if (do_der) then
+               do i = i0, i1
+                  kernels_der(i, l) = s
+               end do
+            end if
+         case (2)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, l)
+                  energies(i) = energies(i) + (x*x)*a
+                  kernels_der(i, l) = x*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, l)
+                  energies(i) = energies(i) + (x*x)*a
+               end do
+            end if
+         case (3)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x*x2)*a
+                  kernels_der(i, l) = x2*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, l)
+                  energies(i) = energies(i) + (x*(x*x))*a
+               end do
+            end if
+         case (4)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*x2)*a
+                  kernels_der(i, l) = (x*x2)*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*x2)*a
+               end do
+            end if
+         case (5)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  x4 = x2*x2
+                  energies(i) = energies(i) + (x*x4)*a
+                  kernels_der(i, l) = x4*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x*(x2*x2))*a
+               end do
+            end if
+         case (6)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  x4 = x2*x2
+                  energies(i) = energies(i) + (x2*x4)*a
+                  kernels_der(i, l) = (x*x4)*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, l)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*(x2*x2))*a
+               end do
+            end if
+         end select
+      end do
+   end subroutine kernel_powers_rows
+
+   subroutine soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, do_der, &
+                                 scale_der, energies, n_der, kernels_der)
+!     energies(i) = sum_l kernels(i, l)**zeta_int*alphas(l) and, with do_der,
+!     kernels_der = kernels**(zeta_int - 1) [*alphas with scale_der] in one pass:
+!     the bits of int_pow_array and matmul. Threads split sites only.
+      implicit none
+      integer, intent(in) :: n_sites
+      integer, intent(in) :: n_sparse
+      integer, intent(in) :: zeta_int
+      integer, intent(in) :: n_der
+      real(dp), intent(in) :: kernels(1:n_sites, 1:n_sparse)
+      real(dp), intent(in) :: alphas(1:n_sparse)
+      logical, intent(in) :: do_der
+      logical, intent(in) :: scale_der
+      real(dp), intent(out) :: energies(1:n_sites)
+      real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+!     Rows per block: of the general powers, and of kernel_powers_rows.
+      integer, parameter :: nb = 128
+      integer, parameter :: nbw = 1024
+      real(dp) :: t(1:nb)
+      real(dp) :: ya(1:nb)
+      real(dp) :: yb(1:nb)
+      real(dp) :: e(1:nb)
+      integer :: i0
+      integer :: nc
+      integer :: i
+      integer :: l
+      integer :: ma
+      integer :: mb
+      integer :: mb0
+
+      if (zeta_int <= 6) then
+         !$omp parallel do default(none) schedule(static) &
+         !$omp shared(n_sites, n_sparse, n_der, zeta_int, kernels, alphas, do_der, scale_der, &
+         !$omp energies, kernels_der) &
+         !$omp private(i0)
+         do i0 = 1, n_sites, nbw
+            call kernel_powers_rows(n_sites, n_sparse, n_der, i0, min(i0 + nbw - 1, n_sites), &
+                                    zeta_int, kernels, alphas, do_der, scale_der, energies, &
+                                    kernels_der)
+         end do
+         !$omp end parallel do
+         return
+      end if
+      if (do_der) then
+         mb0 = zeta_int - 1
+      else
+         mb0 = 0
+      end if
+      !$omp parallel do default(none) schedule(static) &
+      !$omp shared(n_sites, n_sparse, zeta_int, mb0, kernels, alphas, do_der, scale_der, &
+      !$omp energies, kernels_der) &
+      !$omp private(i0, nc, i, l, ma, mb, t, ya, yb, e)
+      do i0 = 1, n_sites, nb
+         nc = min(nb, n_sites - i0 + 1)
+         e(1:nc) = 0.d0
+         do l = 1, n_sparse
+            ma = zeta_int
+            mb = mb0
+            do i = 1, nc
+               t(i) = kernels(i0 + i - 1, l)
+            end do
+            if (iand(ma, 1) == 1) then
+               ya(1:nc) = t(1:nc)
+            else
+               ya(1:nc) = 1.d0
+            end if
+            if (iand(mb, 1) == 1) then
+               yb(1:nc) = t(1:nc)
+            else
+               yb(1:nc) = 1.d0
+            end if
+!           mb < ma, so ma runs out last.
+            do
+               ma = ma/2
+               mb = mb/2
+               if (ma == 0) exit
+               do i = 1, nc
+                  t(i) = t(i)*t(i)
+               end do
+               if (iand(ma, 1) == 1) then
+                  do i = 1, nc
+                     ya(i) = ya(i)*t(i)
+                  end do
+               end if
+               if (iand(mb, 1) == 1) then
+                  do i = 1, nc
+                     yb(i) = yb(i)*t(i)
+                  end do
+               end if
+            end do
+            do i = 1, nc
+               e(i) = e(i) + ya(i)*alphas(l)
+            end do
+            if (do_der) then
+               if (scale_der) then
+                  do i = 1, nc
+                     kernels_der(i0 + i - 1, l) = yb(i)*alphas(l)
+                  end do
+               else
+                  do i = 1, nc
+                     kernels_der(i0 + i - 1, l) = yb(i)
+                  end do
+               end if
+            end if
+         end do
+         energies(i0:i0 + nc - 1) = e(1:nc)
+      end do
+      !$omp end parallel do
+   end subroutine soap_kernel_powers
 
    subroutine get_soap_energy_and_forces(soap, soap_der, delta, zeta0, e0, &
                                          n_neigh, neighbors_list, xyz, do_forces, do_timing, &
@@ -624,9 +913,9 @@ contains
 !     instead of against soap_der, which is then not read.
       logical, intent(in), optional :: contract
       logical :: use_contract
-      real(dp), allocatable :: kernels(:, :)
-      real(dp), allocatable :: kernels_der(:, :)
-      real(dp), allocatable :: Qss(:, :)
+      real(dp), pointer, contiguous :: kernels(:, :)
+      real(dp), pointer, contiguous :: kernels_der(:, :)
+      real(dp), pointer, contiguous :: Qss(:, :)
       real(dp), allocatable :: Qs_copy(:, :)
       real(dp), allocatable :: this_Qss(:)
       real(dp), allocatable :: kernels_copy(:, :)
@@ -652,6 +941,8 @@ contains
       integer :: k1
       integer :: k2
       logical :: is_zeta_int = .false.
+      logical :: fused
+      real(dp) :: no_der(1:1)
 !    integer, allocatable :: neighbors_beg(:), neighbors_end(:)
 
       use_contract = .false.
@@ -676,24 +967,43 @@ contains
       n_sites0 = size(forces, 2)
 
 !   No clearing before a dgemm with beta = 0: it writes every element.
-      allocate (kernels(1:n_sites, 1:n_sparse))
-      allocate (kernels_copy(1:n_sites, 1:n_sparse))
+      call grow_buffer(kernels_buf, n_sites*n_sparse)
+      kernels(1:n_sites, 1:n_sparse) => kernels_buf(1:n_sites*n_sparse)
       if (n_sites > 0) then
          call dgemm("t", "n", n_sites, n_sparse, n_soap, 1.d0, soap, n_soap, Qs, n_soap, 0.d0, &
                     kernels, n_sites)
       end if
+!   Positive integer zeta: energies and kernels_der (scaled by alphas when the
+!   force dgemm wants it) in one pass, without kernels_copy.
+      fused = is_zeta_int .and. zeta_int >= 1
+      if (do_forces) then
+         call grow_buffer(kernels_der_buf, n_sites*n_sparse)
+         kernels_der(1:n_sites, 1:n_sparse) => kernels_der_buf(1:n_sites*n_sparse)
+      end if
+      if (fused) then
+         if (do_forces) then
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .true., &
+                                    n_sites < n_soap, energies, n_sites, kernels_der)
+         else
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .false., &
+                                    .false., energies, 0, no_der)
+         end if
+      else if (is_zeta_int) then
 !   We copy the kernels because it makes the matmul() operation (WHICH SHOULD BY THE WAY BE WRITTEN
 !   USING LAPACK ROUTINES) a lot faster
-      if (is_zeta_int) then
+         allocate (kernels_copy(1:n_sites, 1:n_sparse))
          !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_copy, zeta_int) private(l)
          do l = 1, n_sparse
-            kernels_copy(:, l) = kernels(:, l)**zeta_int
+            call int_pow_array(kernels(:, l), zeta_int, kernels_copy(:, l))
          end do
          !$omp end parallel do
          energies = matmul(kernels_copy, alphas)
+         deallocate (kernels_copy)
       else
+         allocate (kernels_copy(1:n_sites, 1:n_sparse))
          kernels_copy = kernels**zeta
          energies = matmul(kernels_copy, alphas)
+         deallocate (kernels_copy)
       end if
       energies = delta**2*energies + e0
       if (do_timing) then
@@ -706,40 +1016,47 @@ contains
          if (do_timing) then
             call cpu_time(time1)
          end if
-         allocate (kernels_der(1:n_sites, 1:n_sparse))
-         allocate (Qss(1:n_sites, 1:n_soap))
-         allocate (Qs_copy(1:n_soap, 1:n_sparse))
+         call grow_buffer(Qss_buf, n_sites*n_soap)
+         Qss(1:n_sites, 1:n_soap) => Qss_buf(1:n_sites*n_soap)
          allocate (this_Qss(1:n_soap))
 
-         Qs_copy = Qs
-
 !        Each element is its own, so the sparse points run in parallel.
-         if (is_zeta_int) then
-            !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_der, zeta_int) private(l)
-            do l = 1, n_sparse
-               kernels_der(:, l) = kernels(:, l)**(zeta_int - 1)
-            end do
-            !$omp end parallel do
-         else
-            kernels_der = kernels**(zeta - 1.d0)
+         if (.not. fused) then
+            if (is_zeta_int) then
+               !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_der, zeta_int) private(l)
+               do l = 1, n_sparse
+                  call int_pow_array(kernels(:, l), zeta_int - 1, kernels_der(:, l))
+               end do
+               !$omp end parallel do
+            else
+               kernels_der = kernels**(zeta - 1.d0)
+            end if
          end if
+!        alphas scale the smaller of kernels_der and Qs; Qs only through a copy.
          if (n_sites < n_soap) then
-            !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels_der, alphas) private(l)
-            do l = 1, n_sparse
-               kernels_der(:, l) = kernels_der(:, l)*alphas(l)
-            end do
-            !$omp end parallel do
+            if (.not. fused) then
+               !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels_der, alphas) private(l)
+               do l = 1, n_sparse
+                  kernels_der(:, l) = kernels_der(:, l)*alphas(l)
+               end do
+               !$omp end parallel do
+            end if
+            if (n_sites > 0) then
+               call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
+                          Qs, n_soap, 0.d0, Qss, n_sites)
+            end if
          else
+            allocate (Qs_copy(1:n_soap, 1:n_sparse))
             !$omp parallel do default(none) schedule(static) shared(n_sparse, Qs, Qs_copy, alphas) private(l)
             do l = 1, n_sparse
                Qs_copy(:, l) = Qs(:, l)*alphas(l)
             end do
             !$omp end parallel do
-         end if
-
-         if (n_sites > 0) then
-            call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
-                       Qs_copy, n_soap, 0.d0, Qss, n_sites)
+            if (n_sites > 0) then
+               call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
+                          Qs_copy, n_soap, 0.d0, Qss, n_sites)
+            end if
+            deallocate (Qs_copy)
          end if
 
 ! EXPERIMENTAL CODE
@@ -819,9 +1136,10 @@ contains
       end if
 
 !   Wrap it up
-      deallocate (kernels, kernels_copy)
+      nullify (kernels)
       if (do_forces) then
-         deallocate (kernels_der, Qs_copy, Qss, this_Qss)
+         nullify (kernels_der, Qss)
+         deallocate (this_Qss)
       end if
 
       if (do_timing) then
