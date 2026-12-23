@@ -166,6 +166,11 @@ jobs:
         working-directory: turbogap
         run: TURBOGAP_PYTHON=python tests/poly3operator/run.sh
 
+      - name: The 2b Gaussian sums and their tables
+        if: always()
+        working-directory: turbogap
+        run: tests/gap_2b_sums/run.sh
+
       - name: Velocities drawn from Maxwell-Boltzmann
         if: always()
         working-directory: turbogap
