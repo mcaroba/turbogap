@@ -34,16 +34,47 @@ the GPU runs used whole nodes.
 | build | `compile_gpu.sh`, `CSC-Roihu_gfortran_openblas_cuda` | `make OPENMP=0`, `CSC-Roihu_gfortran_openblas_mpi` |
 | layout | one rank per GPU, 72 threads, `--gpu-bind=closest` | one rank per core, one thread |
 
-**Code.** The speed of the potential: master at `8581780`, 2026-11-20. XRD and
-ND from the pair distribution: `e28f1d1`, 2026-11-25, on master since
-`038151b`. The Debye and XPS rows: `perf/mad-rank-local` (`b156426`). The MBD
-section: `perf/mbd-cpu` (`42f2141`), single points.
+The `13c0375` runs used GCC 14.3 and CUDA 12.9.1 on the GPU node (the GCC 13.4
+and CUDA 12.6.3 modules are no longer there) and one GH200 of a whole node.
+
+**Code.** The speed of the potential now: master at `13c0375`, 2026-12-23, the
+CPU and GPU speedups, timed against master `5229af6` in the same jobs at 57,408
+and 307,671 atoms. At every size and on more GPUs and nodes: master at
+`8581780`, 2026-11-20, not measured again since. XRD and ND from the pair
+distribution: `e28f1d1`, 2026-11-25, on master since `038151b`. The Debye and
+XPS rows: `perf/mad-rank-local` (`b156426`). The MBD section: `perf/mbd-cpu`
+(`42f2141`), single points.
 
 ## Speed of the potential
 
 Microseconds of wall time per MD step per atom. In brackets, that times the
 GPUs or cores used: the cost in device- or core-microseconds per atom-step,
 which stays constant when a run scales perfectly.
+
+**Now** (`13c0375`), against master `5229af6` in the same job, and with
+`interpolation_tables = .true.`:
+
+| atoms | 1 GH200, `5229af6` | 1 GH200 | 1 GH200, tables | 1 CPU node, `5229af6` | 1 CPU node |
+| ---: | --- | --- | --- | --- | --- |
+| 57,408 | 2.69 | 0.78 (3.4x) | 0.67 (4.0x) | 1.79 | 0.87 (2.0x) |
+| 307,671 | 2.48 | 0.63 (3.9x) | 0.54 (4.6x) | 1.45 | 0.67 (2.2x) |
+
+At 307,671 atoms a step takes 0.195 s on one GH200 and 0.207 s on a CPU node:
+a CPU node now does the work of about one GH200 (0.94 of one, 0.81 with the
+tables), where it did that of 1.9. Small cells gain less, because the fixed
+costs of a step did not shrink with the rest: at 57,408 atoms one GH200 runs at
+81% of its speed on 307,671 (90% before), and a CPU node at 150 atoms per core
+at 77% of its speed at 800 (90% before). A repeat of the GPU job agreed within
+4%.
+
+`interpolation_tables`, off by default, evaluates the 2b terms and, on the GPU,
+the SOAP radial term from tables: 1.12-1.19x on a GH200 over the two jobs, 1-3%
+on a CPU node. It moves the energy by 2-3e-12 relative and the pressure by up
+to 8e-11, where the default build stays within 1.4e-12 (CPU) and 1.3e-13 (GPU)
+of master's energy.
+
+**Before the speedups** (`8581780`), at every size, on one and four GH200s and
+one and two CPU nodes; this sweep has not been repeated:
 
 | atoms | 1 GH200 | 4 GH200 | 1 CPU node (384) | 2 CPU nodes (768) |
 | ---: | --- | --- | --- | --- |
@@ -54,9 +85,9 @@ which stays constant when a run scales perfectly.
 | 615,342 | 2.7 | 0.87 (3.5) | 1.43 (550) | 0.74 (570) |
 | 1,230,684 | 2.7 | 0.83 (3.3) | 1.41 (540) | 0.73 (560) |
 
-On the large cells a CPU node does the work of about 1.9 GH200s, and a GH200
-node, four GPUs, that of about 1.7 CPU nodes. The two largest cells on more
-CPU nodes:
+In this sweep a CPU node did the work of about 1.9 GH200s on the large cells,
+and a GH200 node, four GPUs, that of about 1.7 CPU nodes. The two largest cells
+on more CPU nodes:
 
 | atoms | 1 CPU node | 2 CPU nodes | 4 CPU nodes | 6 CPU nodes |
 | ---: | --- | --- | --- | --- |
@@ -67,22 +98,30 @@ From one node to six the largest cell keeps 92% of its per-core speed and the
 307,671-atom cell 68%: on six nodes that is 134 atoms per core, where the
 fixed costs of a step weigh in again (below).
 
-**Atoms per GPU.** One GPU is within 15% of its best, 2.7 microseconds per
-atom-step, from about 50k atoms and at it from about 300k; below that the
-fixed costs of a step dominate, and at 7k atoms each atom costs twice as much.
-Over four GPUs the efficiency against one is 74% at 77k atoms per GPU, 77% at
-154k and 81% at 308k. Give each GPU 100k atoms or more.
+**Atoms per GPU.** Before the speedups one GPU was within 15% of its best, 2.7
+microseconds per atom-step, from about 50k atoms and at it from about 300k; now
+it is within 25% at 57k (above). Below that the fixed costs of a step
+dominate, and at 7k atoms each atom costs twice as much. Over four GPUs the
+efficiency against one is 74% at 77k atoms per GPU, 77% at 154k and 81% at
+308k. Give each GPU 100k atoms or more.
 
-**Atoms per CPU core.** The cost per core is within 15% of its best from about
-150 atoms per core and within 5% from 800, and going from one node to two
-loses 3-9% from 300k atoms up (30% at 57k). Small systems pay more than they
-did: the SOAP forces became three times cheaper, the fixed costs of a step did
-not, and at 19 atoms per core a core now runs at 41% of its best. A few
+**Atoms per CPU core.** Before the speedups the cost per core was within 15% of
+its best from about 150 atoms per core and within 5% from 800, and going from
+one node to two lost 3-9% from 300k atoms up (30% at 57k); now 150 atoms per
+core cost 30% more than 800 (above). Small systems paid more once the
+contract-first SOAP forces made SOAP three times cheaper and left the fixed
+costs of a step as they were: at 19 atoms per core a core ran at 41% of its
+best. The speedups of `13c0375` push the same way. A few
 hundred atoms per core or more is the comfortable range. Threads do not help
 on the CPU: 16 per rank reach about 65% of the speed of 16 ranks, so run one
 rank per core -- except for MBD (below).
 
 ## What experimental biasing costs
+
+Measured before the CPU and GPU speedups of `13c0375`. Those make plain MD 2-4x
+faster (above) and change the observables only to make their device streams
+wait for their inputs, so a pattern's factor over plain MD is likely larger now
+than in these tables; they have not been measured again.
 
 ### XRD and ND from the pair distribution
 
@@ -216,6 +255,26 @@ of plain MD on CPUs, 0.6 GB at 307k atoms on 384 ranks, and Debye XRD adds
 at 2.4-2.5 GB.
 
 ## Where the time goes
+
+TurboGAP's own timers at `13c0375`, against master `5229af6` in the same jobs,
+seconds per step at 307,671 atoms:
+
+| | step | SOAP | 2b | 3b | neighbour lists | MPI |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 GH200, `5229af6` | 0.764 | 0.584 | 0.013 | 0.022 | 0.043 | 0.025 |
+| 1 GH200 | 0.195 | 0.141 | 0.013 | 0.006 | 0.012 | 0.003 |
+| 1 GH200, tables | 0.166 | 0.119 | 0.007 | 0.006 | 0.013 | 0.002 |
+| 1 CPU node, `5229af6` | 0.447 | 0.355 | 0.040 | 0.008 | 0.011 | 0.015 |
+| 1 CPU node | 0.207 | 0.176 | 0.004 | 0.001 | 0.005 | 0.006 |
+
+SOAP is three quarters of each saving, 0.44 of the 0.57 s saved on the GPU and
+0.18 of the 0.24 s on a CPU node, and is still most of a step: 72% on the GPU,
+85% on a CPU node. On the GPU the rest comes from the neighbour list, now built
+and kept on the device (0.031 s), MPI (0.022 s) and the 3b term, a warp per
+site (0.016 s); on a CPU node from the 2b sums, vectorised over pairs and
+eleven times cheaper (0.036 s). The merge commit, `13c0375`, lists the changes.
+
+The profiles below are from before the speedups (`8581780`).
 
 **GPU** (four GH200, 307k atoms, nsys on one rank). The device is busy about
 half of each 0.27 s step. Kernel time per step, 133 ms, is led by the
@@ -360,3 +419,8 @@ What the measured code was tested with, and where:
 | two dense black-phosphorus cells | each MBD commit against the one before it: printed outputs identical, CPU and device | alt |
 | 576-atom black phosphorus at 384 x 1, 96 x 4, 24 x 16 | `42f2141` against `0548fb4`, in one job: identical | Roihu CPU node |
 | `tests/regression --gpu`, the vdW cases | vdw_mbd and vdw_mbd_cell_mpi2 pass; the seven others fail with MBD on the device and on the host alike | alt: RTX 5070 |
+| the CPU and GPU speedups (`13c0375`): `tests/regression --cpu`, all 44 cases | each of the 36 commits that change code against its parent: 31 identical, five reorder sums and move the last digits, past which the baseline moved (KNOWN_ISSUES 22) | alt |
+| `tests/regression --gpu`, all cases, at `13c0375` | no failure that master's device build lacks; `relax_gd` at 5e-5, the 1e-9 A control (KNOWN_ISSUES 22) | alt: RTX 5070 |
+| `tests/gap_2b_sums` | the vectorised 2b sums against a direct sum, dG/dr by an h-scan, the interpolation tables against the exact sums | alt, CI |
+| the neighbour list kept on the device, under `dd_integrate = domain` | CO, 7,176 atoms, 120 steps, against the host build: within 6.6e-7 eV, master's device build 6.9e-7 | alt: RTX 5070 |
+| the CO runs of `13c0375` above | energies against master's in the same job: within 1.4e-12 relative on a CPU node and 1.3e-13 on a GH200, with master's E_cons drift | Roihu |

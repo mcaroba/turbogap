@@ -202,8 +202,9 @@ them are in `docs/keywords.html` (searchable) and `docs/keywords.md`.
 | MBD on GPUs | `bin-gpu/turbogap` | one rank per GPU, its cores as threads | decomposition is ignored |
 | experimental biasing | either, by observable | as the GAP | `dd_type = rcb`, `dd_integrate = domain` |
 
-On large cells a 384-core CPU node does the work of about 1.9 GH200s. Give
-each CPU core a few hundred atoms or more, and each GPU 100k or more.
+On a 307k-atom cell a 384-core CPU node does about the work of one GH200. Give
+each CPU core a few hundred atoms or more, and each GPU 100k or more; on GPUs
+`interpolation_tables = .true.` is a further 1.1-1.2x.
 `docs/PERFORMANCE.md` has the measurements behind this section.
 
 ### Domain decomposition
