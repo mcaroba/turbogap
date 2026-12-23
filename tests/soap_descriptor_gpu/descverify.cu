@@ -51,18 +51,8 @@ static void cuda_get_soap_der_one(double* soap_rad_der_d, double* soap_azi_der_d
                   /* if(threadIdx.x==121 && blockIdx.x==154){
 		   printf("\n Pair  %d \n" , k2, i_site);
 		   } */
-                  hipDoubleComplex tmp_1_cnk_d = cnk_d
-                      [i_site +
-                       n_sites *
-                           (k - 1 +
-                            (n - 1) *
-                                k_max)]; //trans_cnk_d[i_site+n_sites*(k-1+(n-1)*k_max)];  //cnk_d[k-1+ k_max*(n-1 +i_site*n_max)];
-                  hipDoubleComplex tmp_2_cnk_d = cnk_d
-                      [i_site +
-                       n_sites *
-                           (k - 1 +
-                            (np - 1) *
-                                k_max)]; //trans_cnk_d[i_site+n_sites*(k-1+(np-1)*k_max)]; //cnk_d[k-1+k_max*(np-1+i_site*n_max)];
+                  hipDoubleComplex tmp_1_cnk_d = cnk_d[CNK_AT(i_site, k - 1, n - 1, n_max, k_max)];
+                  hipDoubleComplex tmp_2_cnk_d = cnk_d[CNK_AT(i_site, k - 1, np - 1, n_max, k_max)];
                   hipDoubleComplex tmp_1_cnk_rad_d = cnk_rad_der_d
                       [k2 +
                        n_atom_pairs *
@@ -145,10 +135,8 @@ static void cuda_get_soap_p(double* soap_d, double* sqrt_dot_p_d, double* multip
                 for (int m = 0; m <= l; m++) {
                   int k = 1 + l * (l + 1) / 2 + m; //k = 1 + l*(l+1)/2 + m
                   counter2++;
-                  hipDoubleComplex tmp_1_cnk_d =
-                      cnk_d[i_site + n_sites * ((k - 1) + (n - 1) * k_max)]; //cnk_d[k-1+k_max*(n-1 +i_site*n_max)];
-                  hipDoubleComplex tmp_2_cnk_d =
-                      cnk_d[i_site + n_sites * ((k - 1) + (np - 1) * k_max)]; //cnk_d[k-1+k_max*(np-1+i_site*n_max)];
+                  hipDoubleComplex tmp_1_cnk_d = cnk_d[CNK_AT(i_site, k - 1, n - 1, n_max, k_max)];
+                  hipDoubleComplex tmp_2_cnk_d = cnk_d[CNK_AT(i_site, k - 1, np - 1, n_max, k_max)];
                   my_soap += multiplicity_array_d[counter2 - 1] * (tmp_1_cnk_d.x * tmp_2_cnk_d.x + tmp_1_cnk_d.y * tmp_2_cnk_d.y);
                   /*               if(isnan(my_soap)){
 			       printf("\n my_soap is nan %lf %lf %lf %lf %lf!!\n", multiplicity_array_d[counter2-1], tmp_1_cnk_d.x, tmp_1_cnk_d.y,tmp_2_cnk_d.x,tmp_2_cnk_d.y);
@@ -505,21 +493,28 @@ static double check_contract(const problem& p, device_problem& d, hipStream_t* s
     for (int q = 0; q < nsoap; q++) q_host[q + (size_t) i * nsoap] /= norm[i];
   double* q_d = upload(q_host);
   double* G_d = upload(G);
-  double* thetas_d = upload(thetas);
-  double* phis_d = upload(phis);
+  std::vector<double> trig(4 * (size_t) npairs);
+  for (int k2 = 0; k2 < npairs; k2++) {
+    trig[k2] = std::cos(thetas[k2]);
+    trig[k2 + (size_t) npairs] = std::sin(thetas[k2]);
+    trig[k2 + 2 * (size_t) npairs] = std::cos(phis[k2]);
+    trig[k2 + 3 * (size_t) npairs] = std::sin(phis[k2]);
+  }
+  double* trig_d = upload(trig);
   int* k2_start_d = upload(k2_start);
   int* n_neigh_d = upload(n_neigh);
   double* pair_d;
   gpuErrchk(hipMalloc((void**) &pair_d, sizeof(double) * 3 * npairs));
-  gpu_soap_keep_expansion(q_d, d.sqrt_dot, d.cnk, d.rad, d.rad_der, d.ang[0], d.ang[1], d.ang[2], d.ang[3], d.rjs, thetas_d,
-                          phis_d, d.k2_i_site, k2_start_d, n_neigh_d, d.multiplicity, d.skip, rcut_max, ns, npairs, nsoap,
-                          p.k_max, p.n_max, p.l_max, s);
+  // Null rl_d: the contraction reads the angular derivatives built above.
+  gpu_soap_keep_expansion(q_d, d.sqrt_dot, d.cnk, d.rad, d.rad_der, d.ang[0], d.ang[1], d.ang[2], d.ang[3], nullptr, nullptr,
+                          d.rjs, trig_d, d.k2_i_site, k2_start_d, n_neigh_d, d.multiplicity, d.skip, rcut_max, ns, npairs,
+                          nsoap, p.k_max, p.n_max, p.l_max, s);
   gpu_soap_pair_contract(G_d, 1.0, pair_d, s);
   gpuErrchk(hipStreamSynchronize(*s));
   std::vector<double> got = fetch(pair_d, 3 * (size_t) npairs);
   hipFree(kept.index_d);
   kept = {};
-  for (void* x : {(void*) q_d, (void*) G_d, (void*) thetas_d, (void*) phis_d, (void*) k2_start_d, (void*) n_neigh_d, (void*) pair_d})
+  for (void* x : {(void*) q_d, (void*) G_d, (void*) trig_d, (void*) k2_start_d, (void*) n_neigh_d, (void*) pair_d})
     hipFree(x);
 
   double err = 0.0;
