@@ -734,6 +734,8 @@ contains
          ! ! $OMP SHARED(cublas_handles, gpu_streams, n_neigh, species, neighbor_species, neighbors_list, rjs, xyz, &
          ! ! $OMP xpdf_d, dV_d, dV, n_atoms_of_species, n_species_actual, n_sites, v_uc, gpu_batch_storage, gpu_exp)
 
+!        The batch streams do not wait for gpu_stream, which allocated and uploaded their inputs.
+         call gpu_stream_sync(gpu_stream)
          !$OMP PARALLEL DO num_threads(n_omp) DEFAULT(SHARED) &
          !$OMP PRIVATE(i,  omp_task, this_i_beg, this_i_end, this_j_beg, this_j_end, n_sites_temp, n_pairs_temp)
 
@@ -1151,6 +1153,8 @@ contains
          ! ! $OMP SHARED(cublas_handles, gpu_streams, n_neigh, species, neighbor_species, neighbors_list, rjs, xyz, &
          ! ! $OMP xpdf_d, dV_d, dV, n_atoms_of_species, n_species_actual, n_sites, v_uc, gpu_batch_storage, gpu_exp, x_pair_distribution)
 
+!        The prefactor, sinc matrix and scattering factors were made on gpu_stream.
+         call gpu_stream_sync(gpu_stream)
          !$OMP PARALLEL DO num_threads(n_omp) DEFAULT(SHARED) &
          !$OMP PRIVATE(i, omp_task, this_i_beg, this_i_end, this_j_beg, this_j_end) &
          !$OMP PRIVATE(n_sites_temp, n_pairs_temp)
@@ -1179,6 +1183,8 @@ contains
          end do
          !$OMP END PARALLEL DO
 
+!        The batch streams may still read what is freed here.
+         call gpu_device_sync()
          call gpu_free_async(xpdf_d, gpu_stream)
          call gpu_free_async(dV_d, gpu_stream)
 

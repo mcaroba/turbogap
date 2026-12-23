@@ -34,6 +34,7 @@ module neighbors
 !  int64 for the bin-count product in cell_grid, which overflows the default
 !  kind before any real cell needs that many bins.
    use, intrinsic :: iso_fortran_env, only: int64
+   use, intrinsic :: iso_c_binding, only: c_loc, c_intptr_t
 #ifdef _GPU
    use mpi
 #endif
@@ -43,6 +44,63 @@ module neighbors
 !  them, and allocator behaviour. Raising it costs batches; lowering it costs
 !  the run.
    real(dp), parameter :: SOAP_BATCH_SAFETY = 1.10d0
+
+!  Most central sites in one GPU SOAP batch: the device waits for the first
+!  batch's host preparation, so smaller ones start it sooner.
+   integer, parameter :: SOAP_BATCH_SITES = 8192
+!  The same for batches built on the device: nothing to overlap, and each costs
+!  the same launches and synchronisations whatever its size.
+   integer, parameter :: SOAP_BATCH_SITES_DEVICE = 32768
+
+!  What build_neighbors_list's last call formed rjs and xyz from, for the device
+!  to form them itself (gap_backend_gpu.f90). geometry_inline: the orthorhombic
+!  minimum image in a box of sides geometry_box_l, not get_distance. Addresses
+!  are integers (0 for none): a type(c_ptr) module variable breaks gfortran 11.
+   integer(c_intptr_t), public, save :: geometry_rjs = 0
+   integer(c_intptr_t), public, save :: geometry_list = 0
+   integer(c_intptr_t), public, save :: geometry_positions = 0
+   integer, public, save :: geometry_n_pairs = 0
+   integer, public, save :: geometry_n_positions = 0
+   logical, public, save :: geometry_inline = .false.
+   real(dp), public, save :: geometry_box_l(1:3) = 0.d0
+   integer, public, save :: geometry_generation = 0
+   integer, public, save :: geometry_calls = 0
+!  Set by evaluate (GPU build) when no host code reads rjs and xyz before the
+!  next rebuild: the geometry loop is skipped between rebuilds, the device forms
+!  them, and the host's keep the last values.
+   logical, public, save :: geometry_device_only = .false.
+   public :: geometry_check_due
+!  The latest build_neighbors_list left this step's rjs and xyz on the host.
+   logical, public, save :: geometry_host_valid = .true.
+
+!  The orthorhombic list built on the device (set by gap_backend_gpu, null on the
+!  CPU). A device-only rebuild with no check due skips the host search: n_neigh
+!  comes back, the list stays there and list_host_valid is false. With a check
+!  due both build it and a difference turns the device off for the run.
+   abstract interface
+      subroutine device_list_iface(positions, n_sites, box_l, mx, my, mz, tol, rcut, do_list, species, &
+                                   n_neigh, n_pairs, built, check_list, check_species)
+         import :: dp
+         real(dp), intent(in), target :: positions(:, :)
+         integer, intent(in) :: n_sites
+         real(dp), intent(in) :: box_l(1:3)
+         integer, intent(in) :: mx
+         integer, intent(in) :: my
+         integer, intent(in) :: mz
+         real(dp), intent(in) :: tol
+         real(dp), intent(in) :: rcut
+         logical, intent(in) :: do_list(:)
+         integer, intent(in), target :: species(:)
+         integer, intent(in), optional :: check_list(:)
+         integer, intent(in), optional :: check_species(:)
+         integer, intent(out) :: n_pairs
+         logical, intent(out) :: built
+         integer, intent(inout), target :: n_neigh(:)
+      end subroutine device_list_iface
+   end interface
+   procedure(device_list_iface), pointer, public, save :: device_list_builder => null()
+   logical, public, save :: list_host_valid = .true.
+   logical, public, save :: device_list_ok = .true.
 
 !  Floor on the room made for one site's neighbours, on top of a quarter over
 !  the mean density. Too small only costs the search a second time.
@@ -284,7 +342,7 @@ contains
 !     Polar angles only for pairs this close, the ones SOAP reads; absent, for
 !     every pair. The rest get 0.
       real(dp), intent(in), optional :: rcut_angles
-      real(dp), intent(in) :: positions(:, :)
+      real(dp), intent(in), target :: positions(:, :)
 !    integer, intent(in) :: species_multiplicity(:), n_species
       integer, intent(in) :: species_supercell(:)
       integer, intent(in) :: indices(1:3)
@@ -297,7 +355,7 @@ contains
       integer, intent(out) :: n_atom_pairs
 !    logical, allocatable, intent(out) :: mask_species(:,:)
 
-      real(dp), allocatable, intent(inout) :: rjs(:)
+      real(dp), allocatable, intent(inout), target :: rjs(:)
       real(dp), allocatable, intent(inout) :: thetas(:)
       real(dp), allocatable, intent(inout) :: phis(:)
       real(dp), allocatable, intent(inout) :: xyz(:, :)
@@ -305,7 +363,7 @@ contains
       real(dp), intent(inout) :: a_box(1:3)
       real(dp), intent(inout) :: b_box(1:3)
       real(dp), intent(inout) :: c_box(1:3)
-      integer, allocatable, intent(inout) :: neighbors_list(:)
+      integer, allocatable, intent(inout), target :: neighbors_list(:)
       integer, allocatable, intent(inout) :: n_neigh(:)
 !    integer, allocatable, intent(inout) :: species_supercell(:,:)
 
@@ -330,6 +388,13 @@ contains
       real(dp) :: vol
       integer, allocatable :: head(:)
       integer, allocatable :: this_list(:)
+!     The orthorhombic search's cells, counting-sorted: cell c holds the sites
+!     cell_atoms(cell_start(c):cell_start(c+1)-1) ascending, cell_pos their positions.
+      integer, allocatable :: cell_of(:)
+      integer, allocatable :: cell_start(:)
+      integer, allocatable :: cell_atoms(:)
+      real(dp), allocatable :: cell_pos(:, :)
+      integer :: p_cell
 !     One column per site, holding that site's neighbours until the offsets
 !     exist. The search has to finish before the count is known, and a column
 !     of its own is what lets a site run without a counter shared with the
@@ -362,7 +427,26 @@ contains
       integer :: my
       integer :: mz
       integer :: i_shift(1:3)
+      integer :: m
       logical :: is_box_square
+!     Orthorhombic minimum image inline, with these cell lengths.
+      logical :: inline_box
+      real(dp) :: gap(1:3, 1:2)
+      real(dp) :: rcut_skip_sq
+      real(dp) :: pos_i(1:3)
+      logical :: keep_angles
+!     thetas and phis hold this list's zero angles; a device-only rebuild leaves
+!     them unwritten, for the next host geometry loop.
+      logical, save :: angles_written = .false.
+      logical :: skip_geometry
+      logical :: species_only
+      logical :: dev_built
+      logical :: dev_check
+      integer :: n_pairs_dev
+      real(dp) :: box_l(1:3)
+      real(dp) :: t
+!     A candidate rejected on one axis.
+      logical :: far
       logical :: is_box_small
       logical, save :: print_cutoff_warning = .true.
       logical, save :: print_shape_warning = .true.
@@ -460,24 +544,60 @@ contains
 !   Tolerance in Angstrom for the ratio of positions to lattice vector. We add this because otherwise
 !   atoms right at the periodic boundary can become problematic
       tol = 1.d-10
+!   Inline orthorhombic minimum image, in the search and the geometry loop.
+      inline_box = is_box_square .and. a_box(1) > 0.d0 .and. b_box(2) > 0.d0 .and. c_box(3) > 0.d0
+      box_l = (/a_box(1), b_box(2), c_box(3)/)
+      dev_built = .false.
+      dev_check = .false.
       if (is_box_square .and. (.not. is_box_small) .and. rebuild_neighbors_list) then
          mx = int(a_box(1)/rcut_max)
          my = int(b_box(2)/rcut_max)
          mz = int(c_box(3)/rcut_max)
-         allocate (head(1:mx*my*mz))
-         head = 0
-         allocate (this_list(1:n_sites))
+!        Only with every angle zero (rcut_angles <= 0): the geometry loop below
+!        then writes no more than the angles, and reads no list.
+         if (associated(device_list_builder) .and. device_list_ok .and. geometry_device_only .and. inline_box &
+             .and. present(rcut_angles)) dev_check = rcut_angles <= 0.d0
+         if (dev_check) then
+            dev_check = geometry_check_due(geometry_generation + 1)
+            if (.not. dev_check) call device_list_builder(positions, n_sites, box_l, mx, my, mz, tol, rcut_max, &
+                                                          do_list, species_supercell, n_neigh, n_pairs_dev, dev_built)
+         end if
+      end if
+      if (is_box_square .and. (.not. is_box_small) .and. rebuild_neighbors_list .and. .not. dev_built) then
+!        The cells as contiguous runs, not linked lists. Each is walked from its
+!        highest index down, the old head-insertion order, so every site's
+!        neighbours keep their order.
+         allocate (cell_of(1:max(n_sites, 1)))
+         !$omp parallel do default(shared) schedule(static) private(i, dist, d, i_shift)
          do i = 1, n_sites
             call get_distance([a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0], positions(1:3, i), &
                               a_box(1:3), b_box(1:3), c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
 !       This is the position within the supercell, we must make sure it really is within the supercell
             dist = dist + [a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0]
-            j = 1 + modulo(int(dist(1)/(a_box(1) + tol)*mx), mx) &
-                + modulo(int(dist(2)/(b_box(2) + tol)*my), my)*mx &
-                + modulo(int(dist(3)/(c_box(3) + tol)*mz), mz)*my*mx
-            this_list(i) = head(j)
-            head(j) = i
+            cell_of(i) = 1 + modulo(int(dist(1)/(a_box(1) + tol)*mx), mx) &
+                         + modulo(int(dist(2)/(b_box(2) + tol)*my), my)*mx &
+                         + modulo(int(dist(3)/(c_box(3) + tol)*mz), mz)*my*mx
          end do
+         !$omp end parallel do
+         allocate (cell_start(1:mx*my*mz + 1))
+         cell_start = 0
+         do i = 1, n_sites
+            cell_start(cell_of(i) + 1) = cell_start(cell_of(i) + 1) + 1
+         end do
+         cell_start(1) = 1
+         do j = 2, mx*my*mz + 1
+            cell_start(j) = cell_start(j) + cell_start(j - 1)
+         end do
+         allocate (cell_atoms(1:max(n_sites, 1)))
+         allocate (cell_pos(1:3, 1:max(n_sites, 1)))
+         allocate (head(1:mx*my*mz))
+         head = cell_start(1:mx*my*mz)
+         do i = 1, n_sites
+            cell_atoms(head(cell_of(i))) = i
+            cell_pos(1:3, head(cell_of(i))) = positions(1:3, i)
+            head(cell_of(i)) = head(cell_of(i)) + 1
+         end do
+         deallocate (head, cell_of)
 !        One traversal, each site into its own column. The offsets cannot be
 !        known before the search -- that is what the second pass used to be
 !        for -- so the columns are sized from the mean density and the search
@@ -485,15 +605,17 @@ contains
 !        once, and not again for this system.
          vol = a_box(1)*b_box(2)*c_box(3)
          cap = max(cap_hint, neighbor_capacity(n_sites, vol, rcut_max))
+         rcut_skip_sq = (rcut_max + 1.d-10)**2
          do
             allocate (scratch(1:cap, i_lo:i_hi))
             !$omp parallel do default(shared) schedule(dynamic, 32) &
-            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift)
+            !$omp private(i, j, k, nn, i2, j2, k2, i3, j3, k3, dist, d, i_shift, m, t, far, p_cell, gap, pos_i)
             do i = 1, n_sites
                if (.not. do_list(i)) cycle
 !              We always count atom i as its own neighbor. This is useful when building the derivatives
                nn = 1
                scratch(1, i) = i
+               pos_i = positions(1:3, i)
 !              Cell coordinates for this atom
                call get_distance([a_box(1)/2.d0, b_box(2)/2.d0, c_box(3)/2.d0], positions(1:3, i), &
                                  a_box(1:3), b_box(1:3), c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
@@ -501,6 +623,11 @@ contains
                i2 = 1 + int(dist(1)/(a_box(1) + tol)*mx)
                j2 = 1 + int(dist(2)/(b_box(2) + tol)*my)
                k2 = 1 + int(dist(3)/(c_box(3) + tol)*mz)
+!              The site's distance from each face of its cell (gap(:, 1) below,
+!              gap(:, 2) above); zero on an axis of fewer than three cells.
+               call cell_gaps(dist(1), i2, (a_box(1) + tol)/mx, mx, gap(1, 1:2))
+               call cell_gaps(dist(2), j2, (b_box(2) + tol)/my, my, gap(2, 1:2))
+               call cell_gaps(dist(3), k2, (c_box(3) + tol)/mz, mz, gap(3, 1:2))
 !              Look for other atoms in this and neighboring cells
                do k3 = k2 - 1, k2 + 1
                   if (mz == 1 .and. k3 /= 1) cycle
@@ -514,9 +641,19 @@ contains
                         if (mx == 1 .and. i3 /= 1) cycle
                         if (mx == 2 .and. i2 == 1 .and. i3 == 0) cycle
                         if (mx == 2 .and. i2 == 2 .and. i3 == 3) cycle
+!                       A cell wholly beyond rcut_max is not read. With three
+!                       or more cells on an axis it is that cell's only image
+!                       in range; 1.d-10 A of slack covers the rounding.
+                        if (cell_offset_sq(gap(1, 1:2), i3 - i2) + cell_offset_sq(gap(2, 1:2), j3 - j2) + &
+                            cell_offset_sq(gap(3, 1:2), k3 - k2) >= rcut_skip_sq) cycle
                         j = 1 + modulo(i3 - 1, mx) + modulo(j3 - 1, my)*mx + modulo(k3 - 1, mz)*mx*my
-                        k = head(j)
-                        do while (k /= 0)
+                        if (inline_box) then
+                           call scan_cell(pos_i, box_l, rcut_max, cell_pos, cell_atoms, cell_start(j), &
+                                          cell_start(j + 1) - 1, i, cap, nn, scratch(:, i))
+                           cycle
+                        end if
+                        do p_cell = cell_start(j + 1) - 1, cell_start(j), -1
+                           k = cell_atoms(p_cell)
                            if (k /= i) then
                               call get_distance(positions(1:3, i), positions(1:3, k), a_box(1:3), b_box(1:3), &
                                                 c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
@@ -525,7 +662,6 @@ contains
                                  if (nn <= cap) scratch(nn, i) = k
                               end if
                            end if
-                           k = this_list(k)
                         end do
                      end do
                   end do
@@ -539,7 +675,7 @@ contains
             cap = maxval(n_neigh) + NEIGHBOR_CAP_SLACK
             deallocate (scratch)
          end do
-         deallocate (head, this_list)
+         deallocate (cell_start, cell_atoms, cell_pos)
 !   The same cell list for every other cell: any lattice with a non-zero
 !   off-diagonal component, and any cell smaller than the cutoff sphere. What
 !   this replaces tested every site against every supercell position, twice per
@@ -552,7 +688,7 @@ contains
 !   a pair inside rcut has |ds_k| < rcut/w_k for the perpendicular width w_k,
 !   and m_k = floor(w_k/rcut) bins make that less than one bin. Which pairs are
 !   accepted does not change -- this only decides which ones are tested.
-      else if (rebuild_neighbors_list) then
+      else if (rebuild_neighbors_list .and. .not. dev_built) then
          call cell_grid(a_box, b_box, c_box, rcut_max, n_sites_supercell, recip, w_cell, vol, mx, my, mz)
 !        Slack so the bound below can never reject a pair the cutoff test would
 !        have taken. The bound is exact in exact arithmetic; 1.d-10 A is far
@@ -648,6 +784,10 @@ contains
 !   written exactly once, so there is nothing shared between sites here either.
       if (rebuild_neighbors_list) then
          call size_the_list(n_neigh, n_sites, k2_start, n_atom_pairs, neighbors_list)
+         list_host_valid = .not. dev_built
+      end if
+!   A list built on the device stays there; the host keeps its size only.
+      if (rebuild_neighbors_list .and. .not. dev_built) then
          !$omp parallel do default(shared) schedule(static) private(i)
          do i = 1, n_sites
             if (do_list(i)) then
@@ -695,47 +835,119 @@ contains
 !   was rebuilt -- which is why this and not the build is the loop that matters
 !   once the Verlet skin is doing its job. Each k2 is written exactly once, so
 !   with the offsets in hand there is nothing shared between sites.
-      !$omp parallel do default(shared) schedule(static) &
-      !$omp private(i, j, k, k2, dist, d, i_shift)
-      do i = 1, n_sites
-         if (do_list(i)) then
-            k2 = k2_start(i) - 1
-            do k = 1, n_neigh(i)
-               k2 = k2 + 1
-               j = neighbors_list(k2)
-               if (k == 1) then
-                  rjs(k2) = 0.d0
-                  xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
-                  thetas(k2) = 0.d0
-                  phis(k2) = 0.d0
+!   Orthorhombic cells take get_distance's minimum image inline, the same
+!   operations in the same order (its cell tests passed in is_box_square).
+!   neighbor_species is written on a rebuild only: it is unchanged between them.
+!   So are the angles when rcut_theta <= 0: all zero, once written.
+      keep_angles = (.not. rebuild_neighbors_list) .and. rcut_theta <= 0.d0 .and. angles_written
+!   A device-only rebuild with no check due needs only the species.
+      skip_geometry = geometry_device_only .and. .not. rebuild_neighbors_list
+      species_only = geometry_device_only .and. rebuild_neighbors_list .and. rcut_theta <= 0.d0 .and. &
+                     .not. geometry_check_due(geometry_generation + 1)
+      if (species_only) then
+!        A list built on the device keeps its species there too.
+         if (.not. dev_built) then
+            !$omp parallel do default(shared) schedule(static) private(i, k, k2)
+            do i = 1, n_sites
+               if (do_list(i)) then
+                  k2 = k2_start(i)
                   neighbor_species(k2) = species_supercell(i)
-               else
-                  call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
-                                    c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
-                  rjs(k2) = d
-                  xyz(1:3, k2) = dist
-                  if (d > rcut_theta) then
-                     thetas(k2) = 0.d0
-                     phis(k2) = 0.d0
-!           Avoid numerical artifacts
-                  else if (dabs(dist(3)) >= d) then
-                     if (dist(3) > 0.d0) then
-                        thetas(k2) = 0.d0
-                     else
-                        thetas(k2) = dacos(-1.d0)
-                     end if
-                     phis(k2) = datan2(dist(2), dist(1))
-                  else
-                     thetas(k2) = dacos(dist(3)/d)
-                     phis(k2) = datan2(dist(2), dist(1))
-                  end if
-                  neighbor_species(k2) = species_supercell(j)
+                  do k = 2, n_neigh(i)
+                     k2 = k2 + 1
+                     neighbor_species(k2) = species_supercell(neighbors_list(k2))
+                  end do
                end if
             end do
+            !$omp end parallel do
          end if
-      end do
-      !$omp end parallel do
+         angles_written = .false.
+         skip_geometry = .true.
+      end if
+      if (.not. skip_geometry) then
+         !$omp parallel do default(shared) schedule(static) &
+         !$omp private(i, j, k, k2, dist, d, i_shift, m, t)
+         do i = 1, n_sites
+            if (do_list(i)) then
+               k2 = k2_start(i) - 1
+               do k = 1, n_neigh(i)
+                  k2 = k2 + 1
+                  j = neighbors_list(k2)
+                  if (k == 1) then
+                     rjs(k2) = 0.d0
+                     xyz(1:3, k2) = (/0.d0, 0.d0, 0.d0/)
+                     if (.not. keep_angles) then
+                        thetas(k2) = 0.d0
+                        phis(k2) = 0.d0
+                     end if
+                     if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(i)
+                  else
+                     if (inline_box) then
+                        d = 0.d0
+                        do m = 1, 3
+                           t = positions(m, j) - positions(m, i)
+                           if (dabs(t) < box_l(m)) then
+                              if (t <= 0.d0) t = t + box_l(m)
+                           else
+                              t = modulo(t, box_l(m))
+                           end if
+                           if (t > box_l(m)/2.d0) t = t - box_l(m)
+                           dist(m) = t
+                           d = d + t**2
+                        end do
+                        d = dsqrt(d)
+                     else
+                        call get_distance(positions(1:3, i), positions(1:3, j), a_box(1:3), b_box(1:3), &
+                                          c_box(1:3), (/.true., .true., .true./), dist, d, i_shift)
+                     end if
+                     rjs(k2) = d
+                     xyz(1:3, k2) = dist
+                     if (keep_angles) then
+                        continue
+                     else if (d > rcut_theta) then
+                        thetas(k2) = 0.d0
+                        phis(k2) = 0.d0
+!           Avoid numerical artifacts
+                     else if (dabs(dist(3)) >= d) then
+                        if (dist(3) > 0.d0) then
+                           thetas(k2) = 0.d0
+                        else
+                           thetas(k2) = dacos(-1.d0)
+                        end if
+                        phis(k2) = datan2(dist(2), dist(1))
+                     else
+                        thetas(k2) = dacos(dist(3)/d)
+                        phis(k2) = datan2(dist(2), dist(1))
+                     end if
+                     if (rebuild_neighbors_list) neighbor_species(k2) = species_supercell(j)
+                  end if
+               end do
+            end if
+         end do
+         !$omp end parallel do
+         if (rcut_theta <= 0.d0) angles_written = .true.
+      end if
       deallocate (k2_start)
+
+      geometry_calls = geometry_calls + 1
+      geometry_host_valid = .not. skip_geometry
+!   With a check due the device builds the list too and compares it with this one.
+      if (dev_check .and. rebuild_neighbors_list) then
+         call device_list_builder(positions, n_sites, box_l, mx, my, mz, tol, rcut_max, do_list, species_supercell, &
+                                  n_neigh, n_pairs_dev, dev_built, check_list=neighbors_list, &
+                                  check_species=neighbor_species)
+         dev_built = .false.
+      end if
+      if (rebuild_neighbors_list) geometry_generation = geometry_generation + 1
+      geometry_n_pairs = n_atom_pairs
+      geometry_n_positions = size(positions, 2)
+      geometry_rjs = 0
+      if (n_atom_pairs > 0) geometry_rjs = transfer(c_loc(rjs(1)), geometry_rjs)
+      geometry_list = 0
+      if (n_atom_pairs > 0) geometry_list = transfer(c_loc(neighbors_list(1)), geometry_list)
+      geometry_positions = 0
+      if (size(positions, 2) > 0) geometry_positions = transfer(c_loc(positions(1, 1)), geometry_positions)
+      geometry_inline = inline_box
+      geometry_box_l = box_l
 
       if (do_timing) then
          call get_time(time2)
@@ -966,6 +1178,40 @@ contains
 
    end subroutine soap_batch_memory_model
 
+!  Device bytes per pair and per site when get_gap_soap contracts (no
+!  soap_cart_der), every buffer counted as live at once: an upper bound.
+   subroutine soap_batch_memory_model_contract(l_max, n_max, n_soap, n_species, n_sparse, &
+                                               bytes_per_pair, bytes_per_site)
+      implicit none
+
+      integer, intent(in) :: l_max
+      integer, intent(in) :: n_max
+      integer, intent(in) :: n_soap
+      integer, intent(in) :: n_species
+      integer, intent(in) :: n_sparse
+      real(dp), intent(out) :: bytes_per_pair
+      real(dp), intent(out) :: bytes_per_site
+
+      integer :: k_max
+
+      k_max = 1 + l_max*(l_max + 1)/2 + l_max
+
+      bytes_per_pair = 16.d0*dfloat(n_max) & ! radial coefficients and their derivatives
+                       + 24.d0*dfloat(n_max) + 16.d0 & ! radial temporaries
+                       + 16.d0*dfloat(k_max) & ! angular coefficients
+                       + 8.d0*dfloat(k_max + l_max + 1) & ! plm and prefl
+                       + 8.d0*dfloat(2*l_max + 6) + 4.d0 & ! angular record
+                       + 24.d0*dfloat(n_max) & ! contraction part_d
+                       + 5.d0*dfloat(n_species) & ! species masks
+                       + 128.d0 ! geometry, pair indices, scatter order
+
+      bytes_per_site = 32.d0*dfloat(k_max)*dfloat(n_max) & ! cnk and the contraction's H
+                       + 24.d0*dfloat(n_soap) & ! soap, Qss, Gp
+                       + 24.d0*dfloat(n_sparse) & ! kernels and their derivatives
+                       + 80.d0 ! energies, forces, virial share, indices
+
+   end subroutine soap_batch_memory_model_contract
+
    subroutine get_number_of_atom_pairs_batches(n_batches, n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                                max_Gbytes_per_process, &
                                                i_beg_list, i_end_list, j_beg_list, j_end_list)
@@ -1147,9 +1393,12 @@ contains
 
       end subroutine
 #ifdef _GPU
+!  central: the sites this descriptor is centred on, the only ones counted.
+!  contract with n_sparse: soap_batch_memory_model_contract.
       subroutine get_number_of_atom_pairs(n_neigh, rjs, rcut, l_max, n_max, n_soap, n_species, &
                                           max_Gbytes_per_process, &
-                                          i_beg_list, i_end_list, j_beg_list, j_end_list)
+                                          i_beg_list, i_end_list, j_beg_list, j_end_list, &
+                                          central, contract, n_sparse, estimated_gb, count_all, device_built)
 
          implicit none
 
@@ -1161,6 +1410,14 @@ contains
          integer, intent(in) :: n_max
          integer, intent(in) :: n_soap
          integer, intent(in) :: n_species
+         logical, intent(in), optional :: central(:)
+         logical, intent(in), optional :: contract
+         integer, intent(in), optional :: n_sparse
+         real(dp), intent(out), optional :: estimated_gb
+!        Every listed pair, an upper bound, for a step with no host rjs.
+         logical, intent(in), optional :: count_all
+!        The batches are built on the device (compute_soap's use_dev).
+         logical, intent(in), optional :: device_built
 
          integer, allocatable, intent(out) :: i_beg_list(:)
          integer, allocatable, intent(out) :: i_end_list(:)
@@ -1184,6 +1441,10 @@ contains
          integer :: n_atom_pairs_in
          integer, allocatable :: k_start(:)
          integer, allocatable :: n_in(:)
+         integer :: n_central
+         logical :: use_contract
+         logical :: all_pairs
+         logical :: on_device
 
          n_sites = size(n_neigh)
          n_atom_pairs = size(rjs)
@@ -1197,25 +1458,58 @@ contains
             k_start(i) = k
             k = k + n_neigh(i)
          end do
-         !$omp parallel do default(shared) schedule(static) private(i, j)
-         do i = 1, n_sites
-            n_in(i) = 0
-            do j = 1, n_neigh(i)
-               if (rjs(k_start(i) + j) < rcut) n_in(i) = n_in(i) + 1
+         all_pairs = .false.
+         if (present(count_all)) all_pairs = count_all
+         if (all_pairs) then
+            n_in(1:n_sites) = n_neigh(1:n_sites)
+         else
+            !$omp parallel do default(shared) schedule(static) private(i, j)
+            do i = 1, n_sites
+               n_in(i) = 0
+               do j = 1, n_neigh(i)
+                  if (rjs(k_start(i) + j) < rcut) n_in(i) = n_in(i) + 1
+               end do
             end do
-         end do
-         !$omp end parallel do
+            !$omp end parallel do
+         end if
+         n_central = n_sites
+         if (present(central)) then
+            do i = 1, n_sites
+               if (.not. central(i)) n_in(i) = 0
+            end do
+            n_central = count(central(1:n_sites))
+         end if
          n_atom_pairs_in = sum(n_in)
 
          k_max = 1 + l_max*(l_max + 1)/2 + l_max
 !   What the descriptor path will actually allocate for these pairs and sites,
 !   enumerated in soap_batch_memory_model rather than folded into one constant.
-         call soap_batch_memory_model(l_max, n_max, n_soap, n_species, bytes_per_pair, bytes_per_site)
+         use_contract = .false.
+         if (present(contract) .and. present(n_sparse)) use_contract = contract
+         if (use_contract) then
+            call soap_batch_memory_model_contract(l_max, n_max, n_soap, n_species, n_sparse, &
+                                                  bytes_per_pair, bytes_per_site)
+         else
+            call soap_batch_memory_model(l_max, n_max, n_soap, n_species, bytes_per_pair, bytes_per_site)
+         end if
          estimated_memory_in_Gbytes = SOAP_BATCH_SAFETY* &
                                       (dfloat(n_atom_pairs_in)*bytes_per_pair &
-                                       + dfloat(n_sites)*bytes_per_site)/1024.d0**3
+                                       + dfloat(n_central)*bytes_per_site)/1024.d0**3
+         if (present(estimated_gb)) estimated_gb = estimated_memory_in_Gbytes
          mem_ratio = estimated_memory_in_Gbytes/max_Gbytes_per_process
          n_chunks = ceiling(mem_ratio)
+!   get_gap_soap is called even with no central site; two batches or more let
+!   the host prepare one while the device runs another.
+         if (n_sites > 0) n_chunks = max(1, n_chunks)
+!   Batches built on the device have no preparation to hide: one will do.
+         on_device = .false.
+         if (present(device_built)) on_device = device_built
+         if (on_device) then
+            n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES_DEVICE - 1)/SOAP_BATCH_SITES_DEVICE)
+         else
+            if (n_central >= 2) n_chunks = max(2, n_chunks)
+            n_chunks = max(n_chunks, (n_central + SOAP_BATCH_SITES - 1)/SOAP_BATCH_SITES)
+         end if
          if (n_chunks > n_sites) then
             n_chunks = n_sites
          end if
@@ -1257,15 +1551,106 @@ contains
             end if
          end do
          return
-
       end subroutine
 #endif
+
+!  Whether the device checks itself on list generation: the 1st, 2nd, 4th, 8th ...
+      logical function geometry_check_due(generation) result(due)
+         integer, intent(in) :: generation
+
+         due = generation <= 2 .or. iand(generation, generation - 1) == 0
+      end function geometry_check_due
 
 !
 ! This subroutine returns the fractional coordinates from a list of
 ! Cartesian positions. This subroutine does NOT carry out unit cell
 ! wrapping. Wrapped Cartesian coordinates should be provided if wrapped
 ! fractional coordinates are wanted.
+!     One cell's candidates for site i, highest index first, by the geometry
+!     loop's minimum image; one axis with |t| >= rcut_max drops a candidate, as
+!     sqrt(fl(t**2)) = |t|. Its own procedure so that the dummies are distinct
+!     and the box and site stay in registers.
+      subroutine scan_cell(pos_i, box_l, rcut_max, cell_pos, cell_atoms, p_beg, p_end, i, cap, nn, list)
+         real(dp), intent(in) :: pos_i(1:3)
+         real(dp), intent(in) :: box_l(1:3)
+         real(dp), intent(in) :: rcut_max
+         real(dp), intent(in) :: cell_pos(:, :)
+         integer, intent(in) :: cell_atoms(:)
+         integer, intent(in) :: p_beg
+         integer, intent(in) :: p_end
+         integer, intent(in) :: i
+         integer, intent(in) :: cap
+         integer, intent(inout) :: nn
+         integer, intent(inout) :: list(:)
+         real(dp) :: t
+         real(dp) :: d
+         logical :: far
+         integer :: p_cell
+         integer :: k
+         integer :: m
+
+         do p_cell = p_end, p_beg, -1
+            k = cell_atoms(p_cell)
+            if (k == i) cycle
+            far = .false.
+            d = 0.d0
+            do m = 1, 3
+               t = cell_pos(m, p_cell) - pos_i(m)
+               if (dabs(t) < box_l(m)) then
+                  if (t <= 0.d0) t = t + box_l(m)
+               else
+                  t = modulo(t, box_l(m))
+               end if
+               if (t > box_l(m)/2.d0) t = t - box_l(m)
+               if (dabs(t) >= rcut_max) then
+                  far = .true.
+                  exit
+               end if
+               d = d + t**2
+            end do
+            if (far) then
+               d = rcut_max
+            else
+               d = dsqrt(d)
+            end if
+            if (d < rcut_max) then
+               nn = nn + 1
+               if (nn <= cap) list(nn) = k
+            end if
+         end do
+      end subroutine scan_cell
+
+!     The site's distances from the lower and upper faces of its cell c, of width
+!     w, along one axis (the max for rounding in c), or zeros with m < 3 cells.
+      pure subroutine cell_gaps(x, c, w, m, g)
+         real(dp), intent(in) :: x
+         integer, intent(in) :: c
+         real(dp), intent(in) :: w
+         integer, intent(in) :: m
+         real(dp), intent(out) :: g(1:2)
+
+         if (m < 3) then
+            g = 0.d0
+         else
+            g(1) = max(0.d0, x - (c - 1)*w)
+            g(2) = max(0.d0, c*w - x)
+         end if
+      end subroutine cell_gaps
+
+!     The squared gap to the cell offset by o (-1, 0, +1) along one axis.
+      pure real(dp) function cell_offset_sq(g, o) result(s)
+         real(dp), intent(in) :: g(1:2)
+         integer, intent(in) :: o
+
+         if (o < 0) then
+            s = g(1)**2
+         else if (o > 0) then
+            s = g(2)**2
+         else
+            s = 0.d0
+         end if
+      end function cell_offset_sq
+
       subroutine get_fractional_coordinates(pos, a, b, c, frac)
 
          implicit none

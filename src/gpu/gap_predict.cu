@@ -72,6 +72,28 @@ extern "C" void gpu_kernels_pow(double* a, double* b, double zeta, int size, hip
       256);
 }
 
+// gpu_kernels_pow to two powers in one pass: b = a^zeta and c = a^zeta2, each
+// element by the same expression as two separate calls, reading a once.
+extern "C" void gpu_kernels_pow2(double* a, double* b, double zeta, double* c, double zeta2, int size, hipStream_t* stream) {
+  int zeta_int = -1;
+  double r = round(zeta);
+  if (r >= 0.0 && r <= 64.0 && fabs(zeta - r) < 1.0e-5)
+    zeta_int = (int) r;
+  int zeta2_int = -1;
+  r = round(zeta2);
+  if (r >= 0.0 && r <= 64.0 && fabs(zeta2 - r) < 1.0e-5)
+    zeta2_int = (int) r;
+
+  tg_parallel_for(
+      "turbogap_kernels_pow2", size, stream,
+      TG_LAMBDA(const int idx) {
+        const double loca = a[idx];
+        b[idx] = (zeta_int >= 0) ? tg_pow_int(loca, zeta_int) : pow(loca, zeta);
+        c[idx] = (zeta2_int >= 0) ? tg_pow_int(loca, zeta2_int) : pow(loca, zeta2);
+      },
+      256);
+}
+
 extern "C" void gpu_axpc(double* a, double dccc, double e0, int size, hipStream_t* stream) {
   tg_parallel_for("turbogap_axpc", size, stream, TG_LAMBDA(const int idx) { a[idx] = dccc * a[idx] + e0; }, 256);
 }

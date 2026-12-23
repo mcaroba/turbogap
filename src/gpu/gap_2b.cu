@@ -128,12 +128,13 @@ static void sum_to_sites(int i_beg, int n_sites, int* first_d, int* n_neigh_d, d
 }
 
 // Every 2b descriptor in one pass. desc_int holds, per descriptor, the two
-// species, n_sparse and the offset of its sparse points in alphas, cutoff and
-// Qs; desc_real holds rcut, delta and sigma.
+// species, n_sparse, the offset of its sparse points in alphas, cutoff and Qs,
+// and the node offset of its table in gh (-1 for none) and the table's n;
+// desc_real holds rcut, delta, sigma and the table's inv_h.
 extern "C" void gpu_get_2b_all(int i_beg, int i_end, int n_pairs, int n_desc, int* desc_int_d, double* desc_real_d,
-                               double* alphas_d, double* cutoff_d, double* Qs_d, double buffer, int* n_neigh_d, int* species_d,
-                               int* neighbor_species_d, double* rjs_d, double* xyz_d, bool do_forces, double* energies_d,
-                               double* forces_d, double* virial_d, hipStream_t* stream) {
+                               double* alphas_d, double* cutoff_d, double* Qs_d, double* gh_d, double buffer, int* n_neigh_d,
+                               int* species_d, int* neighbor_species_d, double* rjs_d, double* xyz_d, bool do_forces,
+                               double* energies_d, double* forces_d, double* virial_d, hipStream_t* stream) {
   if (i_end < i_beg || n_pairs == 0 || n_desc == 0)
     return;
   int n_sites = i_end - i_beg + 1;
@@ -155,14 +156,14 @@ extern "C" void gpu_get_2b_all(int i_beg, int i_end, int n_pairs, int n_desc, in
           int sj = neighbor_species_d[k];
           double r = rjs_d[k];
           for (int d = 0; d < n_desc; d++) {
-            const int* di = desc_int_d + 4 * d;
+            const int* di = desc_int_d + 6 * d;
             if (!((si == di[0] && sj == di[1]) || (si == di[1] && sj == di[0])))
               continue;
-            double rcut = desc_real_d[3 * d];
+            double rcut = desc_real_d[4 * d];
             if (r >= rcut)
               continue;
-            double delta = desc_real_d[3 * d + 1];
-            double sigma = desc_real_d[3 * d + 2];
+            double delta = desc_real_d[4 * d + 1];
+            double sigma = desc_real_d[4 * d + 2];
             double fcut = 1.0;
             double dfcut = 0.0;
             if (r >= rcut - buffer) {
@@ -173,11 +174,34 @@ extern "C" void gpu_get_2b_all(int i_beg, int i_end, int n_pairs, int n_desc, in
             double delta2 = delta * delta;
             double es = 0.0;
             double gs = 0.0;
-            for (int s = di[3]; s < di[3] + di[2]; s++) {
-              double dq = r - Qs_d[s];
-              double tmp = delta2 * alphas_d[s] * cutoff_d[s] * exp(-0.5 * dq * dq / sigma2);
-              es += tmp;
-              gs += tmp * (dq / sigma2 * fcut + dfcut);
+            if (di[4] >= 0) {
+              // gauss_sums_2b_tab of gap_2b_sums.f90: nodes i0 + 1..i0 + 6.
+              const double* gh = gh_d + 2 * di[4];
+              double u = r * desc_real_d[4 * d + 3];
+              int i0 = (int) u;
+              double t = u - (double) i0;
+              double w[6];
+              w[0] = -t * (t - 1.0) * (t + 1.0) * (t - 2.0) * (t - 3.0) / 120.0;
+              w[1] = t * (t - 1.0) * (t + 2.0) * (t - 2.0) * (t - 3.0) / 24.0;
+              w[2] = -(t + 2.0) * (t + 1.0) * (t - 1.0) * (t - 2.0) * (t - 3.0) / 12.0;
+              w[3] = t * (t + 2.0) * (t + 1.0) * (t - 2.0) * (t - 3.0) / 12.0;
+              w[4] = -t * (t + 2.0) * (t + 1.0) * (t - 1.0) * (t - 3.0) / 24.0;
+              w[5] = t * (t + 2.0) * (t + 1.0) * (t - 1.0) * (t - 2.0) / 120.0;
+              double g = 0.0;
+              double h = 0.0;
+              for (int l = 0; l < 6; l++) {
+                g += w[l] * gh[2 * (i0 + 1 + l)];
+                h += w[l] * gh[2 * (i0 + 1 + l) + 1];
+              }
+              es = g;
+              gs = h / sigma2 * fcut + g * dfcut;
+            } else {
+              for (int s = di[3]; s < di[3] + di[2]; s++) {
+                double dq = r - Qs_d[s];
+                double tmp = delta2 * alphas_d[s] * cutoff_d[s] * exp(-0.5 * dq * dq / sigma2);
+                es += tmp;
+                gs += tmp * (dq / sigma2 * fcut + dfcut);
+              }
             }
             e += es * fcut;
             c += -2.0 * gs / r;

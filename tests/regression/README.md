@@ -46,7 +46,9 @@ associative and rank counts legitimately differ in the last digit or two.
 `baseline/COMMIT` names the reference, and `make_baseline.sh` builds it. It was
 master HEAD at the point the refactor started until 2026-09-11, when it moved to
 the GPU merge -- that contract had been met and the stale reference was failing
-14 cases on a 1.2e-12 round-off nobody could act on. See KNOWN_ISSUES 14;
+14 cases on a 1.2e-12 round-off nobody could act on. See KNOWN_ISSUES 14. On
+2026-12-23 it moved again, past master's virial format, its XPS energy fix and
+the reordered sums of the SOAP forces and the CPU speedups (KNOWN_ISSUES 22);
 `baseline/COMMIT` records the parent and submodule SHAs it was built from.
 **Do not regenerate it from a refactored tree** — it is the only thing that
 knows what the code did before, and rebuilding it from the branch under test

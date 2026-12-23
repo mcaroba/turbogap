@@ -70,7 +70,7 @@ run_one() {
 # otherwise the comparison below could pass with both on the host.
 check_where() {
   local name=$1
-  local said='on the device'
+  local said='MBD: runs on the device'
   grep -q "$said" "$WORK/${name}_device/out.log" || {
     printf '    FAIL  %s: the device run does not report MBD on the device\n' "$name"
     return 1

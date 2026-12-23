@@ -29,6 +29,8 @@ module gap_backend
 
    use types
    use gap
+   use gap_2b_sums, only: interpolation_tables_on, tab2b, tab2b_get
+   use error, only: turbogap_abort
    use timing
    use F_B_C
    use iso_c_binding
@@ -39,6 +41,8 @@ module gap_backend
    public :: gap_backend_init
    public :: gap_backend_begin
    public :: gap_backend_end
+   public :: gap_backend_pair_data
+   public :: gap_backend_geometry_on_device
    public :: add_2b_contribution
    public :: add_core_pot_contribution
    public :: add_3b_contribution
@@ -56,6 +60,32 @@ module gap_backend
    type(c_ptr) :: qs_d
    type(c_ptr) :: gpu_stream
 
+!   Kept between evaluations: the list and the pair geometry. A buffer only
+!   grows; cap_* is its size in bytes.
+   integer(c_size_t), save :: cap_neighbor_species = 0
+   integer(c_size_t), save :: cap_neighbors_list = 0
+   integer(c_size_t), save :: cap_rjs = 0
+   integer(c_size_t), save :: cap_xyz = 0
+   integer(c_size_t), save :: cap_positions = 0
+   type(c_ptr), save :: positions_d = c_null_ptr
+   type(c_ptr), save :: mismatch_d = c_null_ptr
+!   The geometry_generation (neighbors.f90) of the device list, and of the last
+!   device geometry checked against the host's; -1 for none.
+   integer, save :: list_generation = -1
+   integer, save :: checked_generation = -1
+!   geometry_calls at the previous evaluation.
+   integer, save :: calls_seen = -1
+!   Cleared for the rest of the run by a failed check.
+   logical, save :: device_geometry_ok = .true.
+!   Between gap_backend_begin and gap_backend_end: the device holds this
+!   evaluation's list and geometry (gap_backend_pair_data).
+   logical, save :: pairs_ready = .false.
+!   The last gap_backend_begin formed rjs and xyz on the device, or matched the host's.
+   logical, save :: geometry_was_device = .false.
+!   geometry_generation whose list and neighbor_species device_list_build left
+!   in neighbors_list_d and neighbor_species_d; -1 = none.
+   integer, save :: device_list_generation = -1
+
 contains
 
 ! Take the stream the backend launches on from gpu_context, so the call itself
@@ -63,16 +93,94 @@ contains
 ! empty body. Called once from the driver, straight after gpu_context_init.
    subroutine gap_backend_init()
       use gpu_context, only: ctx_stream => gpu_stream
+      use neighbors, only: device_list_builder
       implicit none
       gpu_stream = ctx_stream
+      device_list_builder => device_list_build
    end subroutine gap_backend_init
 
-! Upload the neighbour data once for all three contribution calls.
-   subroutine gap_backend_begin(params, rjs, xyz, n_neigh, species, neighbor_species, &
-                                neighbors_list, i_beg, i_end, j_beg, j_end)
+!   build_neighbors_list's device_list_builder: the list into neighbors_list_d and
+!   neighbor_species_d. With check_list and check_species it is compared with the
+!   host's instead, and a difference turns the device build off for the run.
+   subroutine device_list_build(positions, n_sites, box_l, mx, my, mz, tol, rcut, do_list, species, &
+                                n_neigh, n_pairs, built, check_list, check_species)
+      use neighbors, only: device_list_ok, geometry_generation
+      implicit none
+      real(dp), intent(in), target :: positions(:, :)
+      integer, intent(in) :: n_sites
+      real(dp), intent(in) :: box_l(1:3)
+      integer, intent(in) :: mx
+      integer, intent(in) :: my
+      integer, intent(in) :: mz
+      real(dp), intent(in) :: tol
+      real(dp), intent(in) :: rcut
+      logical, intent(in) :: do_list(:)
+      integer, intent(in), target :: species(:)
+      integer, intent(in), optional :: check_list(:)
+      integer, intent(in), optional :: check_species(:)
+      integer, intent(out) :: n_pairs
+      logical, intent(out) :: built
+      integer, intent(inout), target :: n_neigh(:)
+      integer, allocatable, target :: dl(:)
+      integer, allocatable, target :: nn(:)
+      integer, allocatable, target :: got_list(:)
+      integer, allocatable, target :: got_species(:)
+      integer(c_long_long) :: total
+      integer(c_size_t) :: st
+      logical :: grown
+      logical :: same
 
+      built = .false.
+      n_pairs = 0
+      if (n_sites < 1) return
+      allocate (dl(1:n_sites), nn(1:n_sites))
+      dl = merge(1, 0, do_list(1:n_sites))
+      total = gpu_list_count(c_loc(positions), c_loc(dl), c_loc(species), n_sites, box_l(1), box_l(2), box_l(3), &
+                             mx, my, mz, tol, rcut, c_loc(nn), gpu_stream)
+      st = int(total, c_size_t)*c_int
+      grown = .false.
+      call keep_room(neighbors_list_d, cap_neighbors_list, max(st, int(c_int, c_size_t)), grown)
+      call keep_room(neighbor_species_d, cap_neighbor_species, max(st, int(c_int, c_size_t)), grown)
+      call gpu_list_fill(neighbors_list_d, neighbor_species_d, gpu_stream)
+      if (present(check_list)) then
+         same = all(nn == n_neigh(1:n_sites)) .and. size(check_list) == total .and. size(check_species) >= total
+         if (same .and. total > 0) then
+            allocate (got_list(1:total), got_species(1:total))
+            call cpy_dtoh(neighbors_list_d, c_loc(got_list), st, gpu_stream)
+            call cpy_dtoh(neighbor_species_d, c_loc(got_species), st, gpu_stream)
+            call gpu_stream_sync(gpu_stream)
+            same = all(got_list == check_list(1:total)) .and. all(got_species == check_species(1:total))
+         end if
+         if (.not. same) then
+            device_list_ok = .false.
+            write (*, '(A)') ' <<<< GPU >>>> neighbour list built on the device differs from the host''s; '// &
+               'building it on the host from now on'
+         else
+!           The device holds this generation's list too: nothing to upload.
+            device_list_generation = geometry_generation
+         end if
+         return
+      end if
+      n_neigh(1:n_sites) = nn
+      n_pairs = int(total)
+      built = .true.
+!     build_neighbors_list counts this build as the next generation.
+      device_list_generation = geometry_generation + 1
+   end subroutine device_list_build
+
+! Upload the neighbour data once for all three contribution calls. The list goes
+! up when rebuilt; rjs and xyz are formed on the device when build_neighbors_list
+! made them from this list and positions by the orthorhombic minimum image,
+! checked bit for bit on a list's first evaluation, and are uploaded otherwise.
+   subroutine gap_backend_begin(params, rjs, xyz, n_neigh, species, neighbor_species, &
+                                neighbors_list, i_beg, i_end, j_beg, j_end, positions)
+
+      use neighbors, only: geometry_rjs, geometry_list, geometry_positions, geometry_n_pairs, &
+                           geometry_n_positions, geometry_inline, geometry_box_l, geometry_generation, geometry_calls, &
+                           geometry_check_due, geometry_host_valid, list_host_valid
       implicit none
       type(input_parameters), intent(inout) :: params
+      real(dp), intent(in), target :: positions(:, :)
       real(dp), intent(in), allocatable, target :: rjs(:)
       real(dp), intent(in), allocatable, target :: xyz(:, :)
       integer, intent(in), allocatable, target :: n_neigh(:)
@@ -84,26 +192,22 @@ contains
       integer, intent(in) :: j_beg
       integer, intent(in) :: j_end
 
-      call upload_neighbours(n_neigh, species, neighbor_species, rjs, xyz, neighbors_list, i_end, j_end)
-
-   end subroutine gap_backend_begin
-
-!  n_neigh and species up to site i_end, the pair arrays up to pair j_end.
-   subroutine upload_neighbours(n_neigh, species, neighbor_species, rjs, xyz, neighbors_list, i_end, j_end)
-      implicit none
-      integer, intent(in), target :: n_neigh(:)
-      integer, intent(in), target :: species(:)
-      integer, intent(in), target :: neighbor_species(:)
-      real(dp), intent(in), target :: rjs(:)
-      real(dp), intent(in), target :: xyz(:, :)
-      integer, intent(in), target :: neighbors_list(:)
-      integer, intent(in) :: i_end
-      integer, intent(in) :: j_end
-
       integer(c_size_t) :: st_n_sites_int
       integer(c_size_t) :: st_n_atom_pairs_int
       integer(c_size_t) :: st_n_atom_pairs_double
       integer(c_size_t) :: size_maxnp_bytes
+      integer(c_size_t) :: st_positions
+      logical :: grown
+      logical :: own_list
+      logical :: fresh_list
+      logical :: same_data
+      logical :: use_device
+      integer(c_long_long), target :: n_bad
+      logical(c_bool) :: c_false
+      logical(c_bool) :: c_true
+
+      c_false = .false.
+      c_true = .true.
 
 !   i_end, not (i_end - i_beg + 1). This is the fix for the multi-rank crash.
 !
@@ -127,7 +231,7 @@ contains
 !   with a different allocator layout it would silently read another buffer's
 !   data instead of faulting. A single-rank test can never see any of this.
 !
-!   The three buffers below already do exactly this -- j_end, the global top
+!   The pair buffers below already do exactly this -- j_end, the global top
 !   pair index, not the rank's pair count -- as does neighbors_list_d with
 !   size(neighbors_list). These two were the only ones written the other way.
       st_n_sites_int = i_end*sizeof(n_neigh(1))
@@ -137,29 +241,131 @@ contains
       call cpy_htod(c_loc(species), species_d, st_n_sites_int, gpu_stream)
       ! Changed n_atom_pairs to n_atom_pairs_by_rank
       st_n_atom_pairs_int = j_end*sizeof(neighbor_species(1))
-      call gpu_malloc_async(neighbor_species_d, st_n_atom_pairs_int, gpu_stream)
-      call cpy_htod(c_loc(neighbor_species), neighbor_species_d, st_n_atom_pairs_int, gpu_stream)
       st_n_atom_pairs_double = j_end*sizeof(rjs(1))
-      call gpu_malloc_async(rjs_d, st_n_atom_pairs_double, gpu_stream)
-      call cpy_htod(c_loc(rjs), rjs_d, st_n_atom_pairs_double, gpu_stream)
-      call gpu_malloc_async(xyz_d, 3*st_n_atom_pairs_double, gpu_stream)
-      call cpy_htod(c_loc(xyz), xyz_d, 3*st_n_atom_pairs_double, gpu_stream)
-
       size_maxnp_bytes = size(neighbors_list)*c_int
-      call gpu_malloc_async(neighbors_list_d, size_maxnp_bytes, gpu_stream)
-      call cpy_htod(c_loc(neighbors_list), neighbors_list_d, size_maxnp_bytes, gpu_stream)
+      grown = .false.
+      call keep_room(neighbor_species_d, cap_neighbor_species, st_n_atom_pairs_int, grown)
+      call keep_room(neighbors_list_d, cap_neighbors_list, size_maxnp_bytes, grown)
+      call keep_room(rjs_d, cap_rjs, st_n_atom_pairs_double, grown)
+      call keep_room(xyz_d, cap_xyz, 3*st_n_atom_pairs_double, grown)
 
-   end subroutine upload_neighbours
+      own_list = .false.
+      if (size(neighbors_list) > 0) own_list = geometry_list == transfer(c_loc(neighbors_list(1)), geometry_list)
+      fresh_list = grown .or. .not. own_list .or. list_generation /= geometry_generation
+      if (fresh_list .and. own_list .and. .not. grown .and. device_list_generation == geometry_generation) then
+!        Built on the device for this generation (device_list_build).
+         list_generation = geometry_generation
+      else if (fresh_list) then
+         if (.not. list_host_valid) then
+            write (*, '(A)') ' <<<< GPU >>>> the host has no neighbour list to upload'
+            call turbogap_abort()
+         end if
+         call cpy_htod(c_loc(neighbor_species), neighbor_species_d, st_n_atom_pairs_int, gpu_stream)
+         call cpy_htod(c_loc(neighbors_list), neighbors_list_d, size_maxnp_bytes, gpu_stream)
+         list_generation = geometry_generation
+         if (.not. own_list) list_generation = -1
+      end if
+
+      same_data = .false.
+      if (own_list .and. size(rjs) > 0 .and. size(positions, 2) > 0) then
+         same_data = geometry_rjs == transfer(c_loc(rjs(1)), geometry_rjs) .and. geometry_n_pairs >= j_end .and. &
+                     geometry_positions == transfer(c_loc(positions(1, 1)), geometry_positions) .and. &
+                     geometry_n_positions == size(positions, 2)
+      end if
+      use_device = device_geometry_ok .and. geometry_inline .and. same_data .and. geometry_calls /= calls_seen
+      calls_seen = geometry_calls
+
+      if (use_device) then
+         st_positions = 3*size(positions, 2)*sizeof(positions(1, 1))
+         grown = .false.
+         call keep_room(positions_d, cap_positions, st_positions, grown)
+         call cpy_htod(c_loc(positions), positions_d, st_positions, gpu_stream)
+      end if
+
+!     A list with no check due counts as checked once an earlier one has been.
+      if (use_device .and. checked_generation >= 0 .and. checked_generation /= list_generation .and. &
+          .not. geometry_check_due(list_generation)) checked_generation = list_generation
+      if (.not. (use_device .and. checked_generation == list_generation) .and. .not. geometry_host_valid) then
+         write (*, '(A)') ' <<<< GPU >>>> the host skipped the pair geometry but the device cannot form it'
+         call turbogap_abort()
+      end if
+      if (use_device .and. checked_generation == list_generation) then
+         call gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, geometry_box_l(1), &
+                                geometry_box_l(2), geometry_box_l(3), rjs_d, xyz_d, c_false, &
+                                c_null_ptr, gpu_stream)
+      else
+         call cpy_htod(c_loc(rjs), rjs_d, st_n_atom_pairs_double, gpu_stream)
+         call cpy_htod(c_loc(xyz), xyz_d, 3*st_n_atom_pairs_double, gpu_stream)
+         if (use_device) then
+!           First evaluation of this list: count the pairs that differ.
+            if (.not. c_associated(mismatch_d)) call gpu_malloc_async(mismatch_d, int(8, c_size_t), gpu_stream)
+            call gpu_memset_async(mismatch_d, 0, int(8, c_size_t), gpu_stream)
+            call gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, geometry_box_l(1), &
+                                   geometry_box_l(2), geometry_box_l(3), rjs_d, xyz_d, c_true, &
+                                   mismatch_d, gpu_stream)
+            n_bad = 0
+            call cpy_dtoh(mismatch_d, c_loc(n_bad), int(8, c_size_t), gpu_stream)
+            call gpu_stream_sync(gpu_stream)
+            if (n_bad == 0) then
+               checked_generation = list_generation
+            else
+               device_geometry_ok = .false.
+               write (*, '(A,I0,A)') ' <<<< GPU >>>> pair geometry formed on the device differs from the host''s in ', &
+                  n_bad, ' pairs; uploading the host''s from now on'
+            end if
+         end if
+      end if
+
+      geometry_was_device = use_device .and. checked_generation == list_generation
+      pairs_ready = .true.
+
+   end subroutine gap_backend_begin
+
+!   The last evaluation formed rjs and xyz on the device, and still may.
+   logical function gap_backend_geometry_on_device() result(yes)
+      yes = geometry_was_device .and. device_geometry_ok
+   end function gap_backend_geometry_on_device
+
+!   gap_backend_begin's device copies of the whole list for a batch built on the
+!   device; ready is false outside gap_backend_begin ... gap_backend_end.
+   subroutine gap_backend_pair_data(ready, n_neigh_dp, neighbors_list_dp, rjs_dp, xyz_dp)
+      implicit none
+      logical, intent(out) :: ready
+      type(c_ptr), intent(out) :: n_neigh_dp
+      type(c_ptr), intent(out) :: neighbors_list_dp
+      type(c_ptr), intent(out) :: rjs_dp
+      type(c_ptr), intent(out) :: xyz_dp
+
+      ready = pairs_ready
+      n_neigh_dp = n_neigh_d
+      neighbors_list_dp = neighbors_list_d
+      rjs_dp = rjs_d
+      xyz_dp = xyz_d
+   end subroutine gap_backend_pair_data
+
+!   buf made to hold need bytes if it does not; grown says its contents are lost.
+   subroutine keep_room(buf, cap, need, grown)
+      implicit none
+      integer(c_size_t), intent(in) :: need
+      type(c_ptr), intent(inout) :: buf
+      integer(c_size_t), intent(inout) :: cap
+      logical, intent(inout) :: grown
+
+      if (cap >= need .and. c_associated(buf)) return
+      if (c_associated(buf)) call gpu_free_async(buf, gpu_stream)
+      cap = max(need, int(1, c_size_t))
+      cap = cap + cap/8
+      call gpu_malloc_async(buf, cap, gpu_stream)
+      grown = .true.
+   end subroutine keep_room
 
    subroutine gap_backend_end()
       implicit none
 
       call gpu_free_async(species_d, gpu_stream)
       call gpu_free_async(n_neigh_d, gpu_stream)
-      call gpu_free_async(neighbor_species_d, gpu_stream)
-      call gpu_free_async(rjs_d, gpu_stream)
-      call gpu_free_async(xyz_d, gpu_stream)
-      call gpu_free_async(neighbors_list_d, gpu_stream)
+!   neighbor_species_d, neighbors_list_d, rjs_d and xyz_d stay for the next one.
+      pairs_ready = .false.
 
    end subroutine gap_backend_end
 
@@ -199,10 +405,14 @@ contains
       real(dp), allocatable, target :: alphas_all(:)
       real(dp), allocatable, target :: cutoff_all(:)
       real(dp), allocatable, target :: qs_all(:)
+      real(dp), allocatable, target :: gh_all(:, :)
+      integer, allocatable :: tab_it(:)
+      type(c_ptr) :: gh_d
       integer :: i
       integer :: n
       integer :: off
       integer :: n_sparse
+      integer :: n_nodes
       integer(c_size_t) :: st_n_sites_double
       integer(c_size_t) :: st_virial
       logical(c_bool) :: c_do_forces
@@ -245,8 +455,8 @@ contains
       call gpu_malloc_async(virial_2b_d, st_virial, gpu_stream)
       call cpy_htod(c_loc(virial_2b), virial_2b_d, st_virial, gpu_stream)
 
-      allocate (desc_int(1:4, 1:n_distance_2b))
-      allocate (desc_real(1:3, 1:n_distance_2b))
+      allocate (desc_int(1:6, 1:n_distance_2b))
+      allocate (desc_real(1:4, 1:n_distance_2b))
       n_sparse = 0
       do i = 1, n_distance_2b
          n_sparse = n_sparse + distance_2b_hypers(i)%n_sparse
@@ -269,14 +479,43 @@ contains
          qs_all(off + 1:off + n) = distance_2b_hypers(i)%Qs(1:n, 1)
          off = off + n
       end do
+
+!   The host's tables, for the descriptors whose table passed its check:
+!   desc_int(5) is its first node in gh_all, -1 for exact sums.
+      allocate (tab_it(1:n_distance_2b))
+      tab_it = 0
+      n_nodes = 0
+      desc_int(5, 1:n_distance_2b) = -1
+      desc_int(6, 1:n_distance_2b) = 0
+      desc_real(4, 1:n_distance_2b) = 0.d0
+      if (interpolation_tables_on) then
+         do i = 1, n_distance_2b
+            n = distance_2b_hypers(i)%n_sparse
+            call tab2b_get(distance_2b_hypers(i)%rcut, distance_2b_hypers(i)%delta, distance_2b_hypers(i)%sigma, &
+                           distance_2b_hypers(i)%alphas(1:n), distance_2b_hypers(i)%cutoff(1:n), &
+                           distance_2b_hypers(i)%Qs(1:n, 1), tab_it(i))
+            if (.not. tab2b(tab_it(i))%ok) cycle
+            desc_int(5, i) = n_nodes
+            desc_int(6, i) = tab2b(tab_it(i))%n
+            desc_real(4, i) = tab2b(tab_it(i))%inv_h
+            n_nodes = n_nodes + tab2b(tab_it(i))%n + 7
+         end do
+      end if
+      allocate (gh_all(1:2, 1:max(1, n_nodes)))
+      gh_all = 0.d0
+      do i = 1, n_distance_2b
+         if (desc_int(5, i) < 0) cycle
+         gh_all(1:2, desc_int(5, i) + 1:desc_int(5, i) + desc_int(6, i) + 7) = tab2b(tab_it(i))%gh
+      end do
       desc_int_d = to_device(c_loc(desc_int), int(sizeof(desc_int), c_size_t))
       desc_real_d = to_device(c_loc(desc_real), int(sizeof(desc_real), c_size_t))
       alphas_d = to_device(c_loc(alphas_all), int(sizeof(alphas_all), c_size_t))
       cutoff_d = to_device(c_loc(cutoff_all), int(sizeof(cutoff_all), c_size_t))
       qs_d = to_device(c_loc(qs_all), int(sizeof(qs_all), c_size_t))
+      gh_d = to_device(c_loc(gh_all), int(sizeof(gh_all), c_size_t))
 
       call gpu_get_2b_all(i_beg, i_end, sum(n_neigh(i_beg:i_end)), n_distance_2b, desc_int_d, desc_real_d, alphas_d, &
-                          cutoff_d, qs_d, 0.5d0, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, c_do_forces, &
+                          cutoff_d, qs_d, gh_d, 0.5d0, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, c_do_forces, &
                           energies_2b_d, forces_2b_d, virial_2b_d, gpu_stream)
 
       call gpu_free_async(desc_int_d, gpu_stream)
@@ -284,6 +523,7 @@ contains
       call gpu_free_async(alphas_d, gpu_stream)
       call gpu_free_async(cutoff_d, gpu_stream)
       call gpu_free_async(qs_d, gpu_stream)
+      call gpu_free_async(gh_d, gpu_stream)
 
 !     The kernel accumulates into the device buffers, which held the host
 !     totals on entry.

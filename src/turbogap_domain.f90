@@ -675,7 +675,7 @@ contains
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
                                 state%n_sites, state%indices, &
-                                nl%rebuild_neighbors_list, dom%do_list, comm%rank, soap_cutoff(model))
+                                nl%rebuild_neighbors_list, dom%do_list, comm%rank, list_angle_cutoff(model))
       if (nl%rebuild_neighbors_list) then
          !     Get total number of atom pairs
          call comm_allgather(comm, nl%n_atom_pairs, dom%n_atom_pairs_by_rank)
@@ -829,7 +829,7 @@ contains
                                 pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                state%n_sites, state%indices, .true., dom%do_list, comm%rank, soap_cutoff(model))
+                                state%n_sites, state%indices, .true., dom%do_list, comm%rank, list_angle_cutoff(model))
 
       allocate (pairs(1:n_ranks))
       call comm_allgather(dom%legacy%local, nl%n_atom_pairs, pairs)
@@ -943,7 +943,7 @@ contains
                                    pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                    nl%n_atom_pairs, nl%rjs, &
                                    nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                   state%n_sites, state%indices, .false., dom%do_list, comm%rank, soap_cutoff(model))
+                                   state%n_sites, state%indices, .false., dom%do_list, comm%rank, list_angle_cutoff(model))
          return
       end if
 
@@ -1058,7 +1058,7 @@ contains
                                 pdf_list_rcut(model, params, state%a_box, state%b_box, state%c_box, state%indices), &
                                 nl%n_atom_pairs, nl%rjs, &
                                 nl%thetas, nl%phis, nl%xyz, nl%n_neigh_local, nl%neighbors_list, nl%neighbor_species, &
-                                state%n_sites, state%indices, .false., dom%do_list, comm%rank, soap_cutoff(model))
+                                state%n_sites, state%indices, .false., dom%do_list, comm%rank, list_angle_cutoff(model))
    end subroutine legacy_reuse
 
 !  The contiguous block of n sites that rank r of n_ranks handles; the first
@@ -1082,17 +1082,14 @@ contains
 !  Make every rank's copy of the per-site properties whole. Replicated data:
 !  each rank computed its own sites and left zeros elsewhere, so a sum is the
 !  whole reduction; rank 0 sums and broadcasts.
-!  The furthest SOAP reaches: the list builds give polar angles, which only
-!  SOAP reads, to pairs within it. 0 without SOAP.
-   pure real(dp) function soap_cutoff(model)
+!  The distance within which the list builds form pair angles: none, since
+!  both get_soap take sines and cosines from the pair vectors and the host
+!  get_gap_soap forms angles for its other readers.
+   pure real(dp) function list_angle_cutoff(model)
       type(model_t), intent(in) :: model
-      integer :: k
 
-      soap_cutoff = 0.d0
-      do k = 1, model%n_soap_turbo
-         soap_cutoff = max(soap_cutoff, model%soap_turbo_hypers(k)%rcut_max)
-      end do
-   end function soap_cutoff
+      list_angle_cutoff = 0.d0
+   end function list_angle_cutoff
 
    subroutine domain_complete_sites(dom, comm, res, state, params, model, time)
       type(domain_t), intent(inout) :: dom
@@ -1790,8 +1787,9 @@ contains
       type(input_parameters), intent(in) :: params
       type(model_t), intent(in) :: model
       type(times_t), intent(inout) :: time
-      real(dp), allocatable :: part(:, :)
-      real(dp), allocatable :: total(:, :)
+!     Kept between calls: fresh allocations fault more pages than the reduction costs.
+      real(dp), allocatable, save :: part(:, :)
+      real(dp), allocatable, save :: total(:, :)
       real(dp), allocatable :: owned(:, :)
       real(dp), allocatable :: out(:, :)
       real(dp) :: vir_part(1:9, 1:N_CONTRIB)
@@ -1848,21 +1846,27 @@ contains
          call comm_sum_to_root(comm, gpart, gtot, size(gpart))
       end if
 
-!     Families in columns: energy, then the three force components.
-      allocate (part(1:max(nv, 1), 1:max(n, 1)))
-      allocate (total(1:max(nv, 1), 1:max(n, 1)))
-      part = 0.d0
-      total = 0.d0
+!     Families in columns: energy, then the three force components. total is
+!     not cleared: the reduction writes all of it on the root, its only reader.
+      if (allocated(part)) then
+         if (size(part, 1) /= max(nv, 1) .or. size(part, 2) /= max(n, 1)) deallocate (part, total)
+      end if
+      if (.not. allocated(part)) then
+         allocate (part(1:max(nv, 1), 1:max(n, 1)))
+         allocate (total(1:max(nv, 1), 1:max(n, 1)))
+      end if
       vir_part = 0.d0
       do k = 1, n_active
-         col = (k - 1)*per_fam + 1
          if (contrib(k)%forces) vir_part(1:9, k) = reshape(contrib(k)%v_src, [9])
-         if (on_view(k)) cycle
-         part(col, 1:n) = contrib(k)%e_src(1:n)
-         if (contrib(k)%forces) part(col + 1:col + 3, 1:n) = contrib(k)%f_src(1:3, 1:n)
       end do
-
-      call comm_sum_to_root(dom%legacy%local, part, total, size(part))
+!     Alone in the domain the reduction is a copy, so the families go into
+!     total directly. The threaded packings are copies: the same values.
+      if (dom%legacy%local%size == 1) then
+         call pack_families(total, contrib, n_active, on_view, per_fam, n)
+      else
+         call pack_families(part, contrib, n_active, on_view, per_fam, n)
+         call comm_sum_to_root(dom%legacy%local, part, total, size(part))
+      end if
       call comm_sum_to_root(dom%legacy%local, vir_part, vir_dom, 9*N_CONTRIB)
 
       n_out = 1 + nv + n_lp + n_dip
@@ -1871,6 +1875,35 @@ contains
          call legacy_reverse(dom%legacy, total)
          call time_end(time%dd_reverse, "dd_reverse")
          call comm_sum_to_root(dom%legacy%roots, vir_dom, vir_all, 9*N_CONTRIB)
+      end if
+
+!     dd_integrate = domain: the results stay where the atoms are. The owned
+!     sites get their completed sums for the domain's own integrator, and
+!     everyone the whole virial; nothing is gathered.
+      if (dom%integrate) then
+         call comm_bcast(comm, vir_all, 9*N_CONTRIB)
+         if (dom%legacy%local%rank == 0) then
+            n = dom%legacy%n_owned
+            !$omp parallel do default(shared) schedule(static) private(i, k, col)
+            do i = 1, n
+               do k = 1, n_active
+                  col = (k - 1)*per_fam + 1
+                  contrib(k)%e_dst(i) = total(col, i)
+                  if (contrib(k)%forces) contrib(k)%f_dst(1:3, i) = total(col + 1:col + 3, i)
+               end do
+            end do
+            !$omp end parallel do
+            do k = 1, n_active
+               if (contrib(k)%forces) contrib(k)%v_dst = reshape(vir_all(1:9, k), [3, 3])
+            end do
+         end if
+         call contributions_release(res, params, contrib_on)
+         call time_end(time%mpi_ef)
+         return
+      end if
+
+!     Built here: only the gather below reads it.
+      if (dom%legacy%local%rank == 0) then
          allocate (owned(1:n_out, 1:max(dom%legacy%n_owned, 1)))
          do i = 1, dom%legacy%n_owned
             owned(1, i) = res%energies(i)
@@ -1883,27 +1916,6 @@ contains
          end do
       else
          allocate (owned(1:n_out, 1))
-      end if
-
-!     dd_integrate = domain: the results stay where the atoms are. The owned
-!     sites get their completed sums for the domain's own integrator, and
-!     everyone the whole virial; nothing is gathered.
-      if (dom%integrate) then
-         call comm_bcast(comm, vir_all, 9*N_CONTRIB)
-         if (dom%legacy%local%rank == 0) then
-            n = dom%legacy%n_owned
-            do k = 1, n_active
-               col = (k - 1)*per_fam + 1
-               contrib(k)%e_dst(1:n) = total(col, 1:n)
-               if (contrib(k)%forces) then
-                  contrib(k)%f_dst(1:3, 1:n) = total(col + 1:col + 3, 1:n)
-                  contrib(k)%v_dst = reshape(vir_all(1:9, k), [3, 3])
-               end if
-            end do
-         end if
-         call contributions_release(res, params, contrib_on)
-         call time_end(time%mpi_ef)
-         return
       end if
 
       if (comm%rank == 0) then
@@ -1957,6 +1969,37 @@ contains
          call replicate_state(comm, state, params, time)
       end if
    end subroutine legacy_complete
+
+!  legacy_complete's packing: families in columns, energy then the three force
+!  components, zero where a family has no forces or is summed on the view.
+   subroutine pack_families(buf, contrib, n_active, on_view, per_fam, n)
+      real(dp), intent(inout) :: buf(:, :)
+      type(contribution_ref), intent(in) :: contrib(:)
+      integer, intent(in) :: n_active
+      logical, intent(in) :: on_view(:)
+      integer, intent(in) :: per_fam
+      integer, intent(in) :: n
+      integer :: i
+      integer :: k
+      integer :: col
+
+      if (n < 1) then
+         buf = 0.d0
+         return
+      end if
+      !$omp parallel do default(shared) schedule(static) private(i, k, col)
+      do i = 1, size(buf, 2)
+         buf(:, i) = 0.d0
+         if (i > n) cycle
+         do k = 1, n_active
+            if (on_view(k)) cycle
+            col = (k - 1)*per_fam + 1
+            buf(col, i) = contrib(k)%e_src(i)
+            if (contrib(k)%forces) buf(col + 1:col + 3, i) = contrib(k)%f_src(1:3, i)
+         end do
+      end do
+      !$omp end parallel do
+   end subroutine pack_families
 
 !  Legacy: one line per rank at the end of the run, for load balance. Times
 !  are this rank's totals; atoms and pairs are from the last step.

@@ -28,7 +28,11 @@ module turbogap_setup
 #ifndef _GPU
 !  The GPU soap_turbo predates this switch, so only the host build sets it.
    use soap_turbo_radial, only: legacy_filter_seed
+#else
+   use F_B_C, only: gpu_set_soap_radial_tables
+   use iso_c_binding, only: c_bool
 #endif
+   use gap_2b_sums, only: interpolation_tables_on
    use local_prop
    use adaptive_time
    use electronic_stopping
@@ -299,6 +303,10 @@ contains
 ! instead. Every rank reads the input file, so this needs no broadcast.
 #ifndef _GPU
       legacy_filter_seed = params%soap_radial_legacy_filter
+#endif
+      interpolation_tables_on = params%interpolation_tables
+#ifdef _GPU
+      call gpu_set_soap_radial_tables(logical(params%interpolation_tables, kind=c_bool))
 #endif
 
 ! Make randomized initial velocities (and any other use of random_number)

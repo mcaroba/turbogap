@@ -21,9 +21,10 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   enumeration and selection, `gpu_meminfo`, the debug pointer printers.
 - `gpu_blas.cu` / `.h` — hipBLAS handle lifetime and the dense products
   (`mmul_t_n`, `mvmul_n`, `mmul_n_t`, `dgemm_n_n`).
-- `gpu_scan.cu` / `.h` — block reduction, recursive reduction and inclusive
-  scan over per-pair flag arrays. Used by both `mad_pdf` and
-  `mad_electrostatics` to compact their neighbour lists.
+- `gpu_scan.cu` / `.h` — block reduction, recursive reduction, and the
+  integer scan: tile totals, one block's scan of them, then each tile offset
+  by its total. The MAD neighbour lists, the scatter and the device-built
+  lists and batches use it.
 
 **GAP** (declarations in `gap_gpu.h`)
 
@@ -31,16 +32,37 @@ Everything TurboGAP runs on a GPU lives here. It used to live in three files in
   mat-vec products over the sparse set.
 - `gap_2b.cu` — the two-body descriptor and the core repulsive potential, each
   in one launch over every descriptor: a thread per pair, then a thread per
-  site sums its pairs in list order. The core potential's cubic spline,
-  `gpu_spline`/`gpu_spline_der`, lives here.
+  site sums its pairs in list order. With `interpolation_tables` a 2b
+  descriptor whose host table passed its check (`tab2b_get` in `gap_2b_sums.f90`)
+  interpolates that table instead of summing its sparse points. The core
+  potential's cubic spline, `gpu_spline`/`gpu_spline_der`, lives here.
+- `gap_neighbors.cu` — the orthorhombic neighbour list built on the device,
+  entry for entry as `build_neighbors_list` builds it, for runs where only the
+  device reads the list; checked against the host's on a schedule.
+- `gap_pair_geometry.cu` — the pair distances and vectors of the neighbour
+  list, formed from the positions by the host's orthorhombic minimum image,
+  bit for bit, so a kept list needs only the positions uploaded.
 - `gap_3b.cc` — the three-body descriptor. **Stays `.cc`** so the Makefile
   compiles it with `$(CC)`, which passes `-std=c++20`; it needs `<numbers>` and
-  `<bit>`.
+  `<bit>`. One warp per site (`kernel_3b`): the lanes compact the site's
+  in-range neighbours into shared memory with a ballot, then take each triplet
+  together, splitting its sparse points and summing four scalars from which
+  the energy, forces and virial follow, as `get_3b_energy_and_forces` in
+  `gap.f90` does.
 - `gap_soap_radial.cu` — the poly3 and poly3gauss radial expansions and their
   derivatives, plus the global scaling. Two ~200-line kernels; on a GH200 this
-  is where `ncu` measures 5.5% achieved occupancy.
+  is where `ncu` measures 5.5% achieved occupancy. With `interpolation_tables`
+  the non-central poly3gauss pairs come off a table in r cached on the device,
+  built by the exact routine and checked at every interval midpoint; rejected
+  intervals stay exact. That kernel also applies the global scaling.
 - `gap_soap_angular.cu` — associated Legendre arrays, the `exp(i m phi)`
-  coefficients and their derivatives, and the `cnk` contraction.
+  coefficients and their derivatives, and the `cnk` contraction. For
+  `gpu_soap_pair_contract` (`gpu_get_exp_coeff_contract`) only the
+  coefficients and a small per-pair record are formed; the contraction forms
+  the derivatives from the coefficients themselves.
+- `gap_soap_batch.cu` — a SOAP batch built from the neighbour list the device
+  keeps, array for array as `prepare_gap_soap_batch` builds it on the host;
+  `compute_soap` checks the first batch of each list against the host's.
 - `gap_soap_descriptor.cu` — the power spectrum from `cnk`, its normalisation,
   the radial/azimuthal/polar derivatives and their conversion to Cartesian, and
   the transposes those need. Also `gpu_soap_pair_contract`, which forces and

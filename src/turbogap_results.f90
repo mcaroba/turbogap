@@ -49,6 +49,11 @@ module turbogap_results
    public :: results_resize_sites
    public :: results_bcast_sites
 
+   interface zero_sites
+      module procedure zero_sites_1
+      module procedure zero_sites_2
+   end interface zero_sites
+
    interface bcast_sites
       module procedure bcast_sites_1
       module procedure bcast_sites_2
@@ -236,23 +241,23 @@ contains
          !       This needs to be allocated even if no force prediction is needed:
          allocate (res%this_forces(1:3, 1:state%n_sites))
       end if
-      res%energies = 0.d0
-      res%energies_soap = 0.d0
-      res%energies_2b = 0.d0
-      res%energies_3b = 0.d0
-      res%energies_core_pot = 0.d0
-      res%energies_vdw = 0.d0
-      res%energies_estat = 0.d0
-      res%energies_lp = 0.d0
-      res%energies_exp = 0.d0
+      call zero_sites(res%energies)
+      call zero_sites(res%energies_soap)
+      call zero_sites(res%energies_2b)
+      call zero_sites(res%energies_3b)
+      call zero_sites(res%energies_core_pot)
+      call zero_sites(res%energies_vdw)
+      call zero_sites(res%energies_estat)
+      call zero_sites(res%energies_lp)
+      call zero_sites(res%energies_exp)
 !        The dissimilarity accumulators belong to the same step as energies_exp
 !        and are zeroed with it. This is the only point that knows a new
 !        evaluation has begun; get_exp_energies is called once per observable
 !        and mad_ir separately again, so neither can reset them itself.
       exp_dissimilarity = 0.d0
       exp_dissim_ref = 0.d0
-      res%local_dipoles = 0.d0
-      res%energies_dipole = 0.d0
+      call zero_sites(res%local_dipoles)
+      call zero_sites(res%energies_dipole)
       res%dipole = 0.d0
 
       if (perform%pdf) res%energies_pdf = 0.d0
@@ -280,20 +285,18 @@ contains
             !         I don't remember why this needs a pointer <----------------------------------------- CHECK
 
          end if
-         res%local_properties = 0.d0
-
+         call zero_sites(res%local_properties)
          if (params%do_forces) then
-            if (n_pairs /= n_pairs_prev) then
-               if (allocated(res%local_properties_cart_der)) deallocate (res%local_properties_cart_der, &
-                                                                         res%this_local_properties_cart_der)
-               allocate (res%local_properties_cart_der(1:3, 1:n_pairs, 1:params%n_local_properties))
-               allocate (res%this_local_properties_cart_der(1:3, 1:n_pairs, &
-                                                            1:params%n_local_properties))
-               fresh = .true.
+!           Room for n_pairs and an eighth more, kept across rebuilds; read up
+!           to n_pairs only, and zeroed below when a gradient is computed.
+            if (allocated(res%local_properties_cart_der)) then
+               if (size(res%local_properties_cart_der, 2) < n_pairs .or. &
+                   size(res%local_properties_cart_der, 3) /= params%n_local_properties) &
+                  deallocate (res%local_properties_cart_der, res%this_local_properties_cart_der)
             end if
             if (.not. allocated(res%local_properties_cart_der)) then
-               allocate (res%local_properties_cart_der(1:3, 1:n_pairs, 1:params%n_local_properties))
-               allocate (res%this_local_properties_cart_der(1:3, 1:n_pairs, &
+               allocate (res%local_properties_cart_der(1:3, 1:n_pairs + n_pairs/8 + 16, 1:params%n_local_properties))
+               allocate (res%this_local_properties_cart_der(1:3, 1:n_pairs + n_pairs/8 + 16, &
                                                             1:params%n_local_properties))
                fresh = .true.
             end if
@@ -355,14 +358,14 @@ contains
             end if
 
          end if
-         res%forces = 0.d0
-         res%forces_soap = 0.d0
-         res%forces_2b = 0.d0
-         res%forces_3b = 0.d0
-         res%forces_core_pot = 0.d0
-         res%forces_vdw = 0.d0
-         res%forces_estat = 0.d0
-         res%forces_lp = 0.d0
+         call zero_sites(res%forces)
+         call zero_sites(res%forces_soap)
+         call zero_sites(res%forces_2b)
+         call zero_sites(res%forces_3b)
+         call zero_sites(res%forces_core_pot)
+         call zero_sites(res%forces_vdw)
+         call zero_sites(res%forces_estat)
+         call zero_sites(res%forces_lp)
          res%virial_soap = 0.d0
          res%virial_2b = 0.d0
          res%virial_3b = 0.d0
@@ -370,7 +373,7 @@ contains
          res%virial_vdw = 0.d0
          res%virial_estat = 0.d0
          res%virial_lp = 0.d0
-         res%local_virial_vdw_diag = 0.d0
+         call zero_sites(res%local_virial_vdw_diag)
          if (perform%pdf_forces) then
             res%forces_pdf = 0.d0
             res%virial_pdf = 0.d0
@@ -396,6 +399,27 @@ contains
          end if
       end if
    end subroutine results_prepare
+
+!  a = 0 over the last dimension, on threads.
+   subroutine zero_sites_1(a)
+      real(dp), intent(inout) :: a(:)
+      integer :: i
+      !$omp parallel do default(shared) schedule(static) private(i)
+      do i = 1, size(a)
+         a(i) = 0.d0
+      end do
+      !$omp end parallel do
+   end subroutine zero_sites_1
+
+   subroutine zero_sites_2(a)
+      real(dp), intent(inout) :: a(:, :)
+      integer :: i
+      !$omp parallel do default(shared) schedule(static) private(i)
+      do i = 1, size(a, 2)
+         a(:, i) = 0.d0
+      end do
+      !$omp end parallel do
+   end subroutine zero_sites_2
 
 !  Resize every per-site result to n sites, zeroed, leaving unallocated ones
 !  alone. The legacy decomposition calls it on rank 0 once the domains'

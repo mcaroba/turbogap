@@ -38,7 +38,7 @@ module turbogap_evaluate
    use turbogap_structure, only: state_t
    use turbogap_domain, only: domain_t, neighbors_t, domain_complete_e0, domain_complete_sites, domain_total_dipole, &
                               domain_n_total, domain_decomposed, domain_site_values, domain_site_ids, domain_exp_view, &
-                              domain_complete_contributions, exp_on_domains
+                              domain_complete_contributions, exp_on_domains, domain_integrating
    use turbogap_setup, only: model_t, pdf_device_pairs
    use turbogap_results, only: results_t, results_prepare
    use turbogap_loop, only: loop_t
@@ -51,6 +51,11 @@ module turbogap_evaluate
    use turbogap_output, only: print_single_point_energies, write_debug_forces, write_single_point
    use gap_backend, only: gap_backend_begin, gap_backend_end, add_2b_contribution, &
                           add_core_pot_contribution, add_3b_contribution
+#ifdef _GPU
+   use gap_backend, only: gap_backend_geometry_on_device
+   use turbogap_soap, only: soap_batches_on_device
+   use neighbors, only: geometry_device_only
+#endif
    use exp_utils, only: calculate_exp_interpolation, build_exp_weights
    use exp_interface, only: get_write_condition, get_overwrite_condition, preprocess_exp_data
    use read_files, only: write_exp_data
@@ -133,6 +138,7 @@ contains
 
       if (params%do_prediction) then
          !       Assign the e0 to each atom according to its species
+         !$omp parallel do default(shared) schedule(static) private(i, j)
          do i = dom%i_beg, dom%i_end
             do j = 1, model%n_species
                if (state%xyz_species(i) == params%species_types(j)) then
@@ -140,6 +146,7 @@ contains
                end if
             end do
          end do
+         !$omp end parallel do
       end if
       !     Collect all energies
       call domain_complete_e0(dom, comm, res, state, time)
@@ -157,6 +164,15 @@ contains
          gnl => nl
          gj_end = dom%j_end
          allocate (gap_pair(0))
+      end if
+
+!     The GAP list and this evaluation's pair geometry on the device, for SOAP
+!     and then 2b, core_pot and 3b (gap_backend; empty on the CPU).
+      if (params%do_prediction) then
+         call time_start(time%gap)
+         call gap_backend_begin(params, gnl%rjs, gnl%xyz, gnl%n_neigh, state%species, gnl%neighbor_species, &
+                                gnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, gj_end, state%positions)
+         call time_end(time%gap)
       end if
 
       call compute_soap(res, state, gnl, gj_end, gap_pair, dom, model, params, loop, comm, time)
@@ -339,39 +355,32 @@ contains
 
          if (model%n_distance_2b > 0) then
             call term_list(twob_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_2b_contribution(model%n_distance_2b, model%distance_2b_hypers, &
                                      params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                      dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                      res%this_virial, &
                                      res%energies_2b, res%forces_2b, res%virial_2b, time)
-            call gap_backend_end()
          end if
 
          if (model%n_core_pot > 0) then
             call term_list(core_pot_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_core_pot_contribution(model%n_core_pot, model%core_pot_hypers, &
                                            params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                            dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                            res%this_virial, &
                                            res%energies_core_pot, res%forces_core_pot, res%virial_core_pot, time)
-            call gap_backend_end()
          end if
 
          if (model%n_angle_3b > 0) then
             call term_list(angle_cutoff())
-            call gap_backend_begin(params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
-                                   tnl%neighbors_list, dom%i_beg, dom%i_end, dom%j_beg, tj_end)
             call add_3b_contribution(model%n_angle_3b, model%angle_3b_hypers, tnl%neighbors_list, &
                                      params, tnl%rjs, tnl%xyz, tnl%n_neigh, state%species, tnl%neighbor_species, &
                                      dom%i_beg, dom%i_end, dom%j_beg, tj_end, res%this_energies, res%this_forces, &
                                      res%this_virial, &
                                      res%forces, res%energies_3b, res%forces_3b, res%virial_3b, time)
-            call gap_backend_end()
          end if
+
+         call gap_backend_end()
 
          call time_end(time%gap)
          !       Communicate all energies and forces here for all
@@ -379,8 +388,13 @@ contains
          call domain_complete_contributions(dom, comm, res, state, params, model, perform, time)
 
          !       Add up all the energy terms
-         res%energies = res%energies + res%energies_soap + res%energies_2b +&
-              & res%energies_3b + res%energies_core_pot + res%energies_vdw + res%energies_estat !+energies_lp
+!        Per site, on every thread: the same sum for each site, left to right.
+         !$omp parallel do default(shared) schedule(static) private(i)
+         do i = 1, size(res%energies)
+            res%energies(i) = res%energies(i) + res%energies_soap(i) + res%energies_2b(i) + &
+                              res%energies_3b(i) + res%energies_core_pot(i) + res%energies_vdw(i) + res%energies_estat(i)
+         end do
+         !$omp end parallel do
 
          if (model%valid_xps) res%energies_exp = res%energies_exp + res%energies_lp
          if (perform%pdf) res%energies_exp = res%energies_exp + res%energies_pdf
@@ -441,14 +455,29 @@ contains
       if (params%do_prediction .and. .not. params%do_md .and. .not. params%do_mc) then
          call write_single_point(comm, res, state, dyn, params, model, loop)
       end if
+
+#ifdef _GPU
+!     The host skips the pair geometry until the next rebuild only when nothing
+!     on it reads nl%xyz or nl%rjs: not the replicated integrator, vdW,
+!     electrostatics, XPS, the spectra, or a GAP list cut from a longer one.
+      geometry_device_only = params%do_md .and. .not. params%do_mc .and. domain_integrating(dom) .and. &
+                             params%do_prediction .and. gap_backend_geometry_on_device() .and. &
+                             soap_batches_on_device .and. .not. associated(gnl, gap_nl) .and. &
+                             params%vdw_type == "none" .and. &
+                             .not. (do_electrostatics .and. trim(params%estat_method) /= "none") .and. &
+                             .not. (any_has_core_electron_be(model%soap_turbo_hypers) .and. model%valid_xps) .and. &
+                             .not. (params%do_pair_distribution .or. params%do_structure_factor .or. &
+                                    params%do_xrd .or. params%do_nd)
+#endif
    contains
 
 !     The pair distribution, structure factor, XRD and ND, on the structure and
 !     neighbour list given: this rank's own, or the whole-structure view.
-!     tnl: gnl, or gnl cut at rcut when that is shorter than the GAP terms'
-!     reach. tj_end is its last pair.
+!     tnl: gnl, on the host cut at rcut when shorter than the GAP reach; tj_end
+!     its last pair. The device kernels read the uploaded gnl and skip past rcut.
       subroutine term_list(rcut)
          real(dp), intent(in) :: rcut
+#ifndef _GPU
          if (rcut < rcut_gap - RCUT_ROUNDOFF) then
             call cut_neighbors_list(rcut, dom%i_beg, dom%i_end, gnl%n_neigh, gnl%rjs, gnl%thetas, gnl%phis, gnl%xyz, &
                                     gnl%neighbor_species, gnl%neighbors_list, term_nl%n_neigh, term_nl%rjs, &
@@ -456,10 +485,11 @@ contains
                                     term_nl%neighbors_list, term_pair)
             tnl => term_nl
             tj_end = sum(term_nl%n_neigh(dom%i_beg:dom%i_end))
-         else
-            tnl => gnl
-            tj_end = gj_end
+            return
          end if
+#endif
+         tnl => gnl
+         tj_end = gj_end
       end subroutine term_list
 
       real(dp) function twob_cutoff()

@@ -189,6 +189,18 @@ MODULE F_B_C
          real(c_double), value :: zeta
       end subroutine
 
+      subroutine gpu_kernels_pow2(A, B, zeta, C, zeta2, N, gpu_stream) bind(C, name="gpu_kernels_pow2")
+         use iso_c_binding
+         implicit none
+         type(c_ptr), value :: A
+         type(c_ptr), value :: B
+         type(c_ptr), value :: C
+         type(c_ptr) :: gpu_stream
+         integer(c_int), value :: N
+         real(c_double), value :: zeta
+         real(c_double), value :: zeta2
+      end subroutine
+
       subroutine gpu_zero_trunc(V, n_floored, N, gpu_stream) bind(C, name="gpu_zero_trunc")
          use iso_c_binding
          implicit none
@@ -218,6 +230,11 @@ MODULE F_B_C
          real(c_double), value :: e0
       end subroutine
 
+      subroutine gpu_set_soap_radial_tables(on) bind(C, name="gpu_set_soap_radial_tables")
+         use iso_c_binding
+         logical(c_bool), value :: on
+      end subroutine gpu_set_soap_radial_tables
+
       subroutine gpu_set_device(my_rank) bind(C, name="cuda_set_device")
          use iso_c_binding
          integer(c_int), value :: my_rank
@@ -241,6 +258,21 @@ MODULE F_B_C
          type(c_ptr), value :: neighbors_list_d
          type(c_ptr), value :: l_index_d
          type(c_ptr), value :: j2_index_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_soap_accumulate(n_sites, n_all, i2o_d, energies_d, forces_d, virial_d, acc_e_d, acc_f_d, &
+                                     acc_v_d, gpu_stream) bind(C, name="gpu_soap_accumulate")
+         use iso_c_binding
+         integer(c_int), value :: n_sites
+         integer(c_int), value :: n_all
+         type(c_ptr), value :: i2o_d
+         type(c_ptr), value :: energies_d
+         type(c_ptr), value :: forces_d
+         type(c_ptr), value :: virial_d
+         type(c_ptr), value :: acc_e_d
+         type(c_ptr), value :: acc_f_d
+         type(c_ptr), value :: acc_v_d
          type(c_ptr) :: gpu_stream
       end subroutine
 
@@ -318,7 +350,7 @@ MODULE F_B_C
 
       subroutine gpu_get_soap_der(soap_d, sqrt_dot_d, soap_cart_der_d, &
                                   soap_rad_der_d, soap_azi_der_d, soap_pol_der_d, &
-                                  thetas_d, phis_d, rjs_d, &
+                                  trig_d, rjs_d, &
                                   multiplicity_array_d, &
                                   cnk_d, radial_exp_coeff_d, radial_exp_coeff_der_d, angular_exp_coeff_d, &
                                   angular_exp_coeff_rad_der_d, angular_exp_coeff_azi_der_d, angular_exp_coeff_pol_der_d, &
@@ -334,8 +366,7 @@ MODULE F_B_C
          type(c_ptr), value :: soap_rad_der_d
          type(c_ptr), value :: soap_azi_der_d
          type(c_ptr), value :: soap_pol_der_d
-         type(c_ptr), value :: thetas_d
-         type(c_ptr), value :: phis_d
+         type(c_ptr), value :: trig_d
          type(c_ptr), value :: rjs_d
          type(c_ptr), value :: n_neigh_d
          type(c_ptr), value :: i_k2_start_d
@@ -371,7 +402,8 @@ MODULE F_B_C
       end subroutine
 
       subroutine gpu_soap_keep_expansion(soap_d, sqrt_dot_d, cnk_d, rad_d, rad_der_d, &
-                                         ang_d, ang_rad_d, ang_azi_d, ang_pol_d, rjs_d, thetas_d, phis_d, &
+                                         ang_d, ang_rad_d, ang_azi_d, ang_pol_d, rl_d, preflm_d, &
+                                         rjs_d, trig_d, &
                                          k2_i_site_d, k2_start_d, n_neigh_d, multiplicity_d, skip_soap_component_d, &
                                          rcut_max, n_sites, n_pairs, n_soap, k_max, n_max, l_max, gpu_stream) &
          bind(C, name="gpu_soap_keep_expansion")
@@ -385,9 +417,10 @@ MODULE F_B_C
          type(c_ptr), value :: ang_rad_d
          type(c_ptr), value :: ang_azi_d
          type(c_ptr), value :: ang_pol_d
+         type(c_ptr), value :: rl_d
+         type(c_ptr), value :: preflm_d
          type(c_ptr), value :: rjs_d
-         type(c_ptr), value :: thetas_d
-         type(c_ptr), value :: phis_d
+         type(c_ptr), value :: trig_d
          type(c_ptr), value :: k2_i_site_d
          type(c_ptr), value :: k2_start_d
          type(c_ptr), value :: n_neigh_d
@@ -400,6 +433,21 @@ MODULE F_B_C
          integer(c_int), value :: k_max
          integer(c_int), value :: n_max
          integer(c_int), value :: l_max
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+!     trig_d(1:n_atom_pairs, 1:4) = cos and sin of theta, cos and sin of phi:
+!     from xyz_d (3 x n_atom_pairs) with rjs_d when xyz_d is not null, else
+!     from thetas_d and phis_d.
+      subroutine gpu_soap_pair_trig(n_atom_pairs, rjs_d, xyz_d, thetas_d, phis_d, trig_d, gpu_stream) &
+         bind(C, name="gpu_soap_pair_trig")
+         use iso_c_binding
+         integer(c_int), value :: n_atom_pairs
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: xyz_d
+         type(c_ptr), value :: thetas_d
+         type(c_ptr), value :: phis_d
+         type(c_ptr), value :: trig_d
          type(c_ptr) :: gpu_stream
       end subroutine
 
@@ -492,20 +540,48 @@ MODULE F_B_C
          type(c_ptr), value :: S_d
       end subroutine
 
+!     cos_thetas_d: gpu_soap_pair_trig's trig_d, whose first n_atom_pairs
+!     values are cos(theta)
       subroutine gpu_get_plm_array_global(plm_array_global_d, n_atom_pairs, kmax, &
-                                          lmax, thetas_d, gpu_stream) &
+                                          lmax, cos_thetas_d, gpu_stream) &
          bind(C, name="gpu_get_plm_array_global")
          use iso_c_binding
          type(c_ptr), value :: plm_array_global_d
-         type(c_ptr), value :: thetas_d
+         type(c_ptr), value :: cos_thetas_d
          type(c_ptr) :: gpu_stream
          integer(c_int), value :: n_atom_pairs
          integer(c_int), value :: kmax
          integer(c_int), value :: lmax
       end subroutine
 
-      subroutine gpu_get_exp_coeff_array(eimphi_global_d, thetas_d, &
-                                         rjs_d, phis_d, &
+!     trig_d: gpu_soap_pair_trig's cos and sin of theta and phi
+      subroutine gpu_get_exp_coeff_contract(rjs_d, trig_d, &
+                                            mask_d, atom_sigma_in_d, atom_sigma_scaling_d, &
+                                            rcut, n_atom_pairs, n_species, lmax, kmax, &
+                                            prefl_array_global_d, plm_array_global_d, &
+                                            preflm_d, exp_coeff_d, rl_d, gpu_stream) &
+         bind(C, name="gpu_get_exp_coeff_contract")
+         use iso_c_binding
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: trig_d
+         type(c_ptr), value :: mask_d
+         type(c_ptr), value :: atom_sigma_in_d
+         type(c_ptr), value :: atom_sigma_scaling_d
+         real(c_double), value :: rcut
+         integer(c_int), value :: n_atom_pairs
+         integer(c_int), value :: n_species
+         integer(c_int), value :: lmax
+         integer(c_int), value :: kmax
+         type(c_ptr), value :: prefl_array_global_d
+         type(c_ptr), value :: plm_array_global_d
+         type(c_ptr), value :: preflm_d
+         type(c_ptr), value :: exp_coeff_d
+         type(c_ptr), value :: rl_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_get_exp_coeff_array(eimphi_global_d, &
+                                         rjs_d, trig_d, &
                                          mask_d, atom_simga_in_d, atom_simga_scaling_d, &
                                          rcut, n_atom_piars, n_spceies, lmax, kmax, &
                                          prefl_array_global_d, plm_array_global_d, &
@@ -521,7 +597,7 @@ MODULE F_B_C
          use iso_c_binding
          type(c_ptr), value :: eimphi_global_d
          type(c_ptr), value :: rjs_d
-         type(c_ptr), value :: phis_d
+         type(c_ptr), value :: trig_d
          type(c_ptr), value :: mask_d
          type(c_ptr), value :: exp_coeff_d
          type(c_ptr) :: gpu_stream
@@ -535,7 +611,6 @@ MODULE F_B_C
          real(c_double), value :: rcut
          type(c_ptr), value :: eimphi_rad_der_global_d
          type(c_ptr), value :: eimphi_azi_der_global_d
-         type(c_ptr), value :: thetas_d
          type(c_ptr), value :: preflm_d
          type(c_ptr), value :: prefl_array_global_d
          type(c_ptr), value :: plm_array_global_d
@@ -574,17 +649,19 @@ MODULE F_B_C
          logical(c_bool), value :: c_do_derivatives
       end subroutine
 
-      subroutine gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, n_sites, n_neigh_d, n_max, &
+      subroutine gpu_radial_poly3gauss(n_atom_pairs, n_species, mask_d, rjs_d, rcut_hard_d, k2_i_site_d, k2_start_d, &
+                                       n_max, &
                                        ntemp, do_derivatives, exp_coeff_d, exp_coeff_der_d, rcut_soft_d, atom_sigma_d, &
                                        exp_coeff_temp1_d, exp_coeff_temp2_d, exp_coeff_der_temp_d, i_beg, i_end, &
                                        atom_sigma_scaling_d, mode, radial_enhancement, amplitude_scaling_d, alpha_max_d, &
-                                       nf_d, ntemp_der_d, W_d, gpu_stream) &
+                                       nf_d, ntemp_der_d, W_d, global_scaling_d, gpu_stream) &
          bind(C, name="gpu_radial_poly3gauss")
          use iso_c_binding
          type(c_ptr), value :: mask_d
          type(c_ptr), value :: rjs_d
          type(c_ptr), value :: rcut_hard_d
-         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: k2_i_site_d
+         type(c_ptr), value :: k2_start_d
          type(c_ptr), value :: exp_coeff_d
          type(c_ptr), value :: exp_coeff_der_d
          type(c_ptr), value :: rcut_soft_d
@@ -599,10 +676,10 @@ MODULE F_B_C
          type(c_ptr), value :: alpha_max_d
          type(c_ptr), value :: nf_d
          type(c_ptr), value :: W_d
+         type(c_ptr), value :: global_scaling_d
          type(c_ptr) :: gpu_stream
          integer(c_int), value :: n_atom_pairs
          integer(c_int), value :: n_species
-         integer(c_int), value :: n_sites
          integer(c_int), value :: ntemp
          integer(c_int), value :: n_max
          integer(c_int), value :: mode
@@ -684,8 +761,93 @@ MODULE F_B_C
          logical(c_bool), value :: do_derivatives
       end subroutine
 
+      function gpu_list_count(positions_h, do_list_h, species_h, n, lx, ly, lz, mx, my, mz, tol, rcut, n_neigh_h, &
+                              gpu_stream) bind(C, name="gpu_list_count") result(total)
+         use iso_c_binding
+         type(c_ptr), value :: positions_h
+         type(c_ptr), value :: do_list_h
+         type(c_ptr), value :: species_h
+         integer(c_int), value :: n
+         real(c_double), value :: lx
+         real(c_double), value :: ly
+         real(c_double), value :: lz
+         integer(c_int), value :: mx
+         integer(c_int), value :: my
+         integer(c_int), value :: mz
+         real(c_double), value :: tol
+         real(c_double), value :: rcut
+         type(c_ptr), value :: n_neigh_h
+         type(c_ptr) :: gpu_stream
+         integer(c_long_long) :: total
+      end function
+
+      subroutine gpu_list_fill(neighbors_list_d, neighbor_species_d, gpu_stream) bind(C, name="gpu_list_fill")
+         use iso_c_binding
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: neighbor_species_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_soap_batch_build(n_neigh_d, neighbors_list_d, rjs_d, xyz_d, sp_sc_d, mult_sc_d, max_mult, &
+                                      ib, ie, jb, n_pairs_in, n_total, central_species, rcut_max, n_species, &
+                                      n_sites_out, n_pairs_out, n_all_out, gpu_stream) bind(C, name="gpu_soap_batch_build")
+         use iso_c_binding
+         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: xyz_d
+         type(c_ptr), value :: sp_sc_d
+         type(c_ptr), value :: mult_sc_d
+         integer(c_int), value :: max_mult
+         integer(c_int), value :: ib
+         integer(c_int), value :: ie
+         integer(c_int), value :: jb
+         integer(c_int), value :: n_pairs_in
+         integer(c_int), value :: n_total
+         integer(c_int), value :: central_species
+         real(c_double), value :: rcut_max
+         integer(c_int), value :: n_species
+         integer(c_int) :: n_sites_out
+         integer(c_int) :: n_pairs_out
+         integer(c_int) :: n_all_out
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_soap_batch_take(rjs_b, xyz_b, mask_b, nl_b, i2o_pairs_b, n_neigh_h, species_h, species_mult_h, &
+                                     in_to_out_site_h, gpu_stream) bind(C, name="gpu_soap_batch_take")
+         use iso_c_binding
+         type(c_ptr) :: rjs_b
+         type(c_ptr) :: xyz_b
+         type(c_ptr) :: mask_b
+         type(c_ptr) :: nl_b
+         type(c_ptr), value :: i2o_pairs_b
+         type(c_ptr), value :: n_neigh_h
+         type(c_ptr), value :: species_h
+         type(c_ptr), value :: species_mult_h
+         type(c_ptr), value :: in_to_out_site_h
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
+      subroutine gpu_pair_geometry(i_beg, i_end, n_neigh_d, neighbors_list_d, positions_d, lx, ly, lz, rjs_d, xyz_d, &
+                                   check, mismatch_d, gpu_stream) bind(C, name="gpu_pair_geometry")
+         use iso_c_binding
+         integer(c_int), value :: i_beg
+         integer(c_int), value :: i_end
+         type(c_ptr), value :: n_neigh_d
+         type(c_ptr), value :: neighbors_list_d
+         type(c_ptr), value :: positions_d
+         real(c_double), value :: lx
+         real(c_double), value :: ly
+         real(c_double), value :: lz
+         type(c_ptr), value :: rjs_d
+         type(c_ptr), value :: xyz_d
+         logical(c_bool), value :: check
+         type(c_ptr), value :: mismatch_d
+         type(c_ptr) :: gpu_stream
+      end subroutine
+
       subroutine gpu_get_2b_all(i_beg, i_end, n_pairs, n_desc, desc_int_d, desc_real_d, alphas_d, cutoff_d, Qs_d, &
-                                buffer, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, do_forces, energies_d, &
+                                gh_d, buffer, n_neigh_d, species_d, neighbor_species_d, rjs_d, xyz_d, do_forces, energies_d, &
                                 forces_d, virial_d, gpu_stream) &
          bind(C, name="gpu_get_2b_all")
          use iso_c_binding
@@ -698,6 +860,7 @@ MODULE F_B_C
          type(c_ptr), value :: alphas_d
          type(c_ptr), value :: cutoff_d
          type(c_ptr), value :: Qs_d
+         type(c_ptr), value :: gh_d
          real(c_double), value :: buffer
          type(c_ptr), value :: n_neigh_d
          type(c_ptr), value :: species_d

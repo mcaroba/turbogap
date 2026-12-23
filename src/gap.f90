@@ -31,6 +31,7 @@ module gap
    use threads, only: threads_in_use
 
    use splines
+   use gap_2b_sums, only: interpolation_tables_on, tab2b, tab2b_get, gauss_sums_2b, gauss_sums_2b_tab
 #ifdef _GPU
    use F_B_C
    use iso_c_binding
@@ -108,7 +109,7 @@ contains
         n_neigh, neighbors_list, xyz, do_forces, do_timing, &
         energies, forces, virial, solo_time_soap, soap_d, &
         soap_der_d, n_neigh_d,&
-        & n_pairs)
+        & n_pairs, xyz_dev, neighbors_list_dev, acc_d, in_to_out_site)
       !   soap(1:n_soap, 1:n_sites)
 
       !use mpi
@@ -194,8 +195,19 @@ contains
       type(c_ptr) :: j2_index_d
       type(c_ptr) :: pair_start_d
       type(c_ptr) :: xyz_d
+!     xyz already on the device, the caller's: not uploaded here and not freed
+      type(c_ptr), intent(in), optional :: xyz_dev
+!     The batch's neighbours list already on the device (a batch built there);
+!     neighbors_list is then not read. The caller keeps and frees it.
+      type(c_ptr), intent(in), optional :: neighbors_list_dev
+!     The evaluation's energy, force and virial totals on the device: the batch
+!     is added into them through in_to_out_site, and energies and forces are unset.
+      type(c_ptr), intent(in), optional :: acc_d(1:3)
+      integer, intent(in), target, optional :: in_to_out_site(:)
       type(c_ptr) :: neighbors_list_d
       type(c_ptr) :: forces_d
+      type(c_ptr) :: i2o_d
+      logical :: on_dev_acc
       real(dp), intent(inout) :: solo_time_soap
       type(c_ptr), intent(inout) :: soap_der_d
       type(c_ptr), intent(inout) :: soap_d
@@ -256,26 +268,36 @@ contains
       call gpu_malloc_async(energies_d, st_energies, gpu_stream)
 
       call gpu_blas_mmul_t_n(cublas_handle, Qs_d, soap_d, kernels_d, n_sparse, n_soap, n_sites)
-      call gpu_kernels_pow(kernels_d, kernels_copy_d, zeta, size_kernels, gpu_stream)
+!     With forces, kernels^(zeta-1) in the same pass as kernels^zeta.
+      mzetam = zeta - 1
+      if (do_forces) then
+         call gpu_malloc_async(kernels_der_d, st_kernels, gpu_stream)
+         call gpu_kernels_pow2(kernels_d, kernels_copy_d, zeta, kernels_der_d, mzetam, size_kernels, gpu_stream)
+      else
+         call gpu_kernels_pow(kernels_d, kernels_copy_d, zeta, size_kernels, gpu_stream)
+      end if
       call gpu_blas_mvmul_n(cublas_handle, kernels_copy_d, alphas_d, energies_d, n_sites, n_sparse)
 
       call gpu_axpe(energies_d, cdelta_ene, e0, size_energies, gpu_stream)
 
       allocate (tmp_energies(1:n_sites))
       energies = 0.d0
+      on_dev_acc = present(acc_d) .and. present(in_to_out_site)
+      i2o_d = c_null_ptr
+      if (on_dev_acc) then
+         call gpu_malloc_async(i2o_d, int(max(1, size(in_to_out_site)), c_size_t)*c_int, gpu_stream)
+         if (size(in_to_out_site) > 0) call cpy_htod(c_loc(in_to_out_site), i2o_d, &
+                                                     int(size(in_to_out_site), c_size_t)*c_int, gpu_stream)
+      end if
 
       if (do_forces) then
 
          st_soap = size_soap*sizeof(Qss(1, 1))
 
-         call gpu_malloc_async(kernels_der_d, st_kernels, gpu_stream)
          call gpu_malloc_async(Qss_d, st_soap, gpu_stream)
          call gpu_malloc_async(Qs_copy_d, st_Qs, gpu_stream)
 
          call cpy_dtod(Qs_d, Qs_copy_d, st_Qs, gpu_stream)
-
-         mzetam = zeta - 1
-         call gpu_kernels_pow(kernels_d, kernels_der_d, mzetam, size_kernels, gpu_stream)
 
          if (n_sites < n_soap) then
             call gpu_matvect(kernels_der_d, alphas_d, n_sites, n_sparse, gpu_stream)
@@ -298,17 +320,22 @@ contains
          st_n_pairs = n_pairs*sizeof(n_pairs)
          call gpu_malloc_async(l_index_d, st_n_pairs, gpu_stream)
          call gpu_malloc_async(j2_index_d, st_n_pairs, gpu_stream)
-         call gpu_malloc_async(neighbors_list_d, st_n_pairs, gpu_stream)
-         call cpy_htod(c_loc(neighbors_list), neighbors_list_d, st_n_pairs, gpu_stream)
+         if (present(neighbors_list_dev)) then
+            neighbors_list_d = neighbors_list_dev
+         else
+            call gpu_malloc_async(neighbors_list_d, st_n_pairs, gpu_stream)
+            call cpy_htod(c_loc(neighbors_list), neighbors_list_d, st_n_pairs, gpu_stream)
+         end if
          st_neigh = (n_sites + 1)*sizeof(n_pairs)
          call gpu_malloc_async(pair_start_d, st_neigh, gpu_stream)
          call cpy_htod(c_loc(pair_start), pair_start_d, st_neigh, gpu_stream)
          call gpu_pair_indices(n_sites, n_sites0, pair_start_d, neighbors_list_d, l_index_d, j2_index_d, gpu_stream)
          call gpu_free_async(pair_start_d, gpu_stream)
-         call gpu_free_async(neighbors_list_d, gpu_stream)
+         if (.not. present(neighbors_list_dev)) call gpu_free_async(neighbors_list_d, gpu_stream)
 
          virial = 0.d0
-         forces = 0.d0
+!        Unset for the device totals: the caller reads neither it nor energies.
+         if (.not. on_dev_acc) forces = 0.d0
 
          n1xyz = size(xyz, 1)
          n2xyz = size(xyz, 2)
@@ -318,7 +345,11 @@ contains
          n2forces = size(forces, 2)
          size_forces = n1forces*n2forces
 
-         allocate (tmp_forces(1:n1forces, 1:n2forces))
+         if (on_dev_acc) then
+            allocate (tmp_forces(1:3, 1:1))
+         else
+            allocate (tmp_forces(1:n1forces, 1:n2forces))
+         end if
          allocate (tmp_virial(1:3, 1:3))
 
          n1virial = size(virial, 1)
@@ -330,9 +361,13 @@ contains
          n3soap_der = size(soap_der, 3)
          size_soap_der = n1soap_der*n2soap_der*n3soap_der
 
-         st_xyz = size_xyz*sizeof(xyz(1, 1))
-         call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
-         call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         if (present(xyz_dev)) then
+            xyz_d = xyz_dev
+         else
+            st_xyz = size_xyz*sizeof(xyz(1, 1))
+            call gpu_malloc_async(xyz_d, st_xyz, gpu_stream)
+            call cpy_htod(c_loc(xyz), xyz_d, st_xyz, gpu_stream)
+         end if
 
          st_forces = size_forces*sizeof(forces(1, 1))
          call gpu_malloc_async(forces_d, st_forces, gpu_stream)
@@ -348,12 +383,23 @@ contains
                                            forces_d, &
                                            n_pairs, gpu_stream)
 
-         call cpy_dtoh(forces_d, c_loc(tmp_forces), st_forces, gpu_stream)
-         call cpy_dtoh(virial_d, c_loc(tmp_virial), st_virial, gpu_stream)
+         if (on_dev_acc) then
+            call gpu_soap_accumulate(n_sites, n2forces, i2o_d, energies_d, forces_d, virial_d, acc_d(1), acc_d(2), &
+                                     acc_d(3), gpu_stream)
+         else
+            call cpy_dtoh(forces_d, c_loc(tmp_forces), st_forces, gpu_stream)
+            call cpy_dtoh(virial_d, c_loc(tmp_virial), st_virial, gpu_stream)
+         end if
 
       end if
 
-      call cpy_dtoh(energies_d, c_loc(tmp_energies), st_energies, gpu_stream)
+      if (on_dev_acc) then
+         if (.not. do_forces) call gpu_soap_accumulate(n_sites, 0, i2o_d, energies_d, c_null_ptr, c_null_ptr, &
+                                                       acc_d(1), acc_d(2), acc_d(3), gpu_stream)
+         call gpu_free_async(i2o_d, gpu_stream)
+      else
+         call cpy_dtoh(energies_d, c_loc(tmp_energies), st_energies, gpu_stream)
+      end if
 
       if (do_timing) then
          call cpu_time(time2)
@@ -365,7 +411,7 @@ contains
       call gpu_free_async(kernels_der_d, gpu_stream)
       call gpu_free_async(Qss_d, gpu_stream)
       call gpu_free_async(Qs_copy_d, gpu_stream)
-      call gpu_free_async(xyz_d, gpu_stream)
+      if (.not. present(xyz_dev)) call gpu_free_async(xyz_d, gpu_stream)
       call gpu_free_async(kernels_d, gpu_stream)
       call gpu_free_async(kernels_copy_d, gpu_stream)
 
@@ -377,11 +423,12 @@ contains
 
       call gpu_free_async(energies_d, gpu_stream)
 
-      energies = tmp_energies
-
-      if (do_forces) then
-         forces = tmp_forces
-         virial = tmp_virial
+      if (.not. on_dev_acc) then
+         energies = tmp_energies
+         if (do_forces) then
+            forces = tmp_forces
+            virial = tmp_virial
+         end if
       end if
 
       deallocate (kernels, kernels_copy, tmp_energies)
@@ -580,7 +627,56 @@ contains
    real(dp), pointer :: Qs(:, :) => null()
    private :: alphas, Qs
 
+!  get_soap_energy_and_forces's kernels, kernels_der and Qss, megabytes each
+!  and needed several times a step: kept, only grown. Not used in parallel regions.
+   real(dp), allocatable, target :: kernels_buf(:)
+   real(dp), allocatable, target :: kernels_der_buf(:)
+   real(dp), allocatable, target :: Qss_buf(:)
+   private :: kernels_buf, kernels_der_buf, Qss_buf
+
+!  The sparse set's zero pattern, from build_zero_plan: sparse points zero in
+!  the same components form a group whose dgemm skips them. Kernel columns are in
+!  plan order: column c holds sparse point perm(c), col is the inverse.
+   type zero_group
+      integer :: c0 = 0
+      integer :: c1 = 0
+      integer :: nc = 0
+      logical :: leading = .false.
+      integer, allocatable :: comp(:)
+      real(dp), allocatable :: Qg(:, :)
+   end type zero_group
+   type zero_plan
+      real(dp), pointer :: Qs_src(:, :) => null()
+      integer :: n_soap = 0
+      integer :: n_sparse = 0
+      integer :: n0 = 0
+      integer :: n_groups = 0
+      integer, allocatable :: perm(:)
+      integer, allocatable :: col(:)
+      real(dp), allocatable :: Qp(:, :)
+      type(zero_group), allocatable :: g(:)
+   end type zero_plan
+!  One plan per descriptor, found by the address of its Qs; past max_zero_plans none.
+   integer, parameter :: max_zero_plans = 16
+   type(zero_plan), target :: zero_plans(1:max_zero_plans)
+   integer :: n_zero_plans = 0
+   type(zero_plan), pointer :: zplan => null()
+   private :: zero_group, zero_plan, max_zero_plans, zero_plans, n_zero_plans, zplan
+
 contains
+
+   subroutine grow_buffer(buf, n)
+!     Make buf hold at least n elements. The contents are not kept.
+      implicit none
+      real(dp), allocatable, intent(inout) :: buf(:)
+      integer, intent(in) :: n
+
+      if (allocated(buf)) then
+         if (size(buf) >= n) return
+         deallocate (buf)
+      end if
+      allocate (buf(1:n))
+   end subroutine grow_buffer
 
    subroutine soap_backend_begin(hypers)
 !     Point at one descriptor's sparse set. The GPU branch's version of this
@@ -588,16 +684,425 @@ contains
       use types, only: soap_turbo
       implicit none
       type(soap_turbo), intent(in), target :: hypers
+      integer :: k
 
       alphas => hypers%alphas
       Qs => hypers%Qs
+      zplan => null()
+      do k = 1, n_zero_plans
+         if (associated(zero_plans(k)%Qs_src, Qs)) then
+            if (zero_plans(k)%n_soap == size(Qs, 1) .and. zero_plans(k)%n_sparse == size(Qs, 2)) then
+               zplan => zero_plans(k)
+               exit
+            end if
+         end if
+      end do
+      if (.not. associated(zplan) .and. n_zero_plans < max_zero_plans) then
+         n_zero_plans = n_zero_plans + 1
+         zplan => zero_plans(n_zero_plans)
+         call build_zero_plan(Qs, zplan)
+      end if
    end subroutine soap_backend_begin
 
    subroutine soap_backend_end()
       implicit none
       nullify (alphas)
       nullify (Qs)
+      nullify (zplan)
    end subroutine soap_backend_end
+
+   subroutine build_zero_plan(Qs_src, p)
+!     Group the sparse points by their exactly zero components, which add
+!     nothing to a kernel or to Qss. A group needs min_points points and a
+!     quarter of its components zero; only the first max_patterns patterns count.
+      implicit none
+      real(dp), pointer, intent(in) :: Qs_src(:, :)
+      type(zero_plan), intent(inout) :: p
+      integer, parameter :: max_patterns = 32
+      integer, parameter :: min_points = 64
+      logical, allocatable :: zmask(:, :)
+      integer, allocatable :: pat(:)
+      integer :: npat(0:max_patterns)
+      integer :: gid(0:max_patterns)
+      integer :: rep(1:max_patterns)
+      integer :: n_soap
+      integer :: n_sparse
+      integer :: nrep
+      integer :: nz
+      integer :: l
+      integer :: r
+      integer :: k
+      integer :: c
+      integer :: g
+      integer :: ng
+      integer :: nc
+
+      n_soap = size(Qs_src, 1)
+      n_sparse = size(Qs_src, 2)
+      p%Qs_src => Qs_src
+      p%n_soap = n_soap
+      p%n_sparse = n_sparse
+      p%n_groups = 0
+      p%n0 = n_sparse
+
+      allocate (zmask(1:n_soap, 1:max_patterns), pat(1:n_sparse))
+      pat = 0
+      nrep = 0
+      do l = 1, n_sparse
+         nz = count(Qs_src(:, l) == 0.d0)
+         if (4*nz < n_soap .or. nz == n_soap) cycle
+         do r = 1, nrep
+            if (all((Qs_src(:, l) == 0.d0) .eqv. zmask(:, r))) exit
+         end do
+         if (r > nrep) then
+            if (nrep == max_patterns) cycle
+            nrep = nrep + 1
+            zmask(:, nrep) = Qs_src(:, l) == 0.d0
+         end if
+         pat(l) = r
+      end do
+
+      npat = 0
+      do l = 1, n_sparse
+         npat(pat(l)) = npat(pat(l)) + 1
+      end do
+      gid = 0
+      ng = 0
+      do r = 1, nrep
+         if (npat(r) >= min_points) then
+            ng = ng + 1
+            gid(r) = ng
+            rep(ng) = r
+         end if
+      end do
+      if (ng == 0) return
+
+      p%n_groups = ng
+      allocate (p%perm(1:n_sparse), p%col(1:n_sparse), p%g(1:ng))
+      c = 0
+      do l = 1, n_sparse
+         if (gid(pat(l)) == 0) then
+            c = c + 1
+            p%perm(c) = l
+         end if
+      end do
+      p%n0 = c
+      do g = 1, ng
+         p%g(g)%c0 = c + 1
+         do l = 1, n_sparse
+            if (gid(pat(l)) == g) then
+               c = c + 1
+               p%perm(c) = l
+            end if
+         end do
+         p%g(g)%c1 = c
+      end do
+      do c = 1, n_sparse
+         p%col(p%perm(c)) = c
+      end do
+
+      allocate (p%Qp(1:n_soap, 1:p%n0))
+      do c = 1, p%n0
+         p%Qp(:, c) = Qs_src(:, p%perm(c))
+      end do
+      do g = 1, ng
+         associate (gr => p%g(g))
+            nc = count(.not. zmask(:, rep(g)))
+            gr%nc = nc
+            allocate (gr%comp(1:nc), gr%Qg(1:nc, gr%c0:gr%c1))
+            gr%comp = pack([(k, k=1, n_soap)],.not. zmask(:, rep(g)))
+            gr%leading = all(gr%comp == [(k, k=1, nc)])
+            do c = gr%c0, gr%c1
+               gr%Qg(:, c) = Qs_src(gr%comp, p%perm(c))
+            end do
+         end associate
+      end do
+      deallocate (zmask, pat)
+   end subroutine build_zero_plan
+
+   subroutine int_pow_array(x, n, y)
+!     x**n by libgcc's __powidf2 square-and-multiply, as gfortran forms it for
+!     a runtime n, bit for bit, but with the element loops inside so they vectorise.
+      implicit none
+      real(dp), intent(in), contiguous :: x(:)
+      integer, intent(in) :: n
+      real(dp), intent(out), contiguous :: y(:)
+      real(dp), allocatable :: t(:)
+      integer :: m
+      integer :: i
+      integer :: ns
+
+      ns = size(x)
+      m = abs(n)
+      if (iand(m, 1) == 1) then
+         y(1:ns) = x(1:ns)
+      else
+         y(1:ns) = 1.d0
+      end if
+      if (m > 1) then
+         allocate (t(1:ns))
+         t(1:ns) = x(1:ns)
+         do
+            m = m/2
+            if (m == 0) exit
+            do i = 1, ns
+               t(i) = t(i)*t(i)
+            end do
+            if (iand(m, 1) == 1) then
+               do i = 1, ns
+                  y(i) = y(i)*t(i)
+               end do
+            end if
+         end do
+         deallocate (t)
+      end if
+      if (n < 0) y(1:ns) = 1.d0/y(1:ns)
+   end subroutine int_pow_array
+
+   subroutine kernel_powers_rows(n_sites, n_sparse, n_der, i0, i1, zeta_int, kernels, alphas, &
+                                 do_der, scale_der, energies, kernels_der, col, der_in_col)
+!     soap_kernel_powers for rows i0..i1 and zeta_int <= 6, with int_pow_array's
+!     products written out (x**5 = x*((x*x)*(x*x))): the same bits, one loop over
+!     the rows per sparse point. s = 1 without scale_der; multiplying by it is exact.
+!     col: sparse point l's kernels are in column col(l), its kernels_der too if der_in_col.
+      implicit none
+      integer, intent(in) :: n_sites
+      integer, intent(in) :: n_sparse
+      integer, intent(in) :: n_der
+      integer, intent(in) :: i0
+      integer, intent(in) :: i1
+      integer, intent(in) :: zeta_int
+      real(dp), intent(in) :: kernels(1:n_sites, 1:n_sparse)
+      real(dp), intent(in) :: alphas(1:n_sparse)
+      logical, intent(in) :: do_der
+      logical, intent(in) :: scale_der
+      real(dp), intent(inout) :: energies(1:n_sites)
+      real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+      integer, intent(in), optional :: col(1:n_sparse)
+      logical, intent(in), optional :: der_in_col
+      real(dp) :: a
+      real(dp) :: s
+      real(dp) :: x
+      real(dp) :: x2
+      real(dp) :: x4
+      integer :: i
+      integer :: l
+      integer :: kc
+      integer :: dc
+      logical :: dcol
+
+      dcol = .false.
+      if (present(der_in_col)) dcol = der_in_col
+      energies(i0:i1) = 0.d0
+      do l = 1, n_sparse
+         kc = l
+         if (present(col)) kc = col(l)
+         dc = l
+         if (dcol) dc = kc
+         a = alphas(l)
+         s = 1.d0
+         if (scale_der) s = a
+         select case (zeta_int)
+         case (1)
+            do i = i0, i1
+               energies(i) = energies(i) + kernels(i, kc)*a
+            end do
+            if (do_der) then
+               do i = i0, i1
+                  kernels_der(i, dc) = s
+               end do
+            end if
+         case (2)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  energies(i) = energies(i) + (x*x)*a
+                  kernels_der(i, dc) = x*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  energies(i) = energies(i) + (x*x)*a
+               end do
+            end if
+         case (3)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x*x2)*a
+                  kernels_der(i, dc) = x2*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  energies(i) = energies(i) + (x*(x*x))*a
+               end do
+            end if
+         case (4)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*x2)*a
+                  kernels_der(i, dc) = (x*x2)*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*x2)*a
+               end do
+            end if
+         case (5)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  x4 = x2*x2
+                  energies(i) = energies(i) + (x*x4)*a
+                  kernels_der(i, dc) = x4*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x*(x2*x2))*a
+               end do
+            end if
+         case (6)
+            if (do_der) then
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  x4 = x2*x2
+                  energies(i) = energies(i) + (x2*x4)*a
+                  kernels_der(i, dc) = (x*x4)*s
+               end do
+            else
+               do i = i0, i1
+                  x = kernels(i, kc)
+                  x2 = x*x
+                  energies(i) = energies(i) + (x2*(x2*x2))*a
+               end do
+            end if
+         end select
+      end do
+   end subroutine kernel_powers_rows
+
+   subroutine soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, do_der, &
+                                 scale_der, energies, n_der, kernels_der, col, der_in_col)
+!     energies(i) = sum_l kernels(i, l)**zeta_int*alphas(l) and, with do_der,
+!     kernels_der = kernels**(zeta_int - 1) [*alphas with scale_der] in one pass:
+!     the bits of int_pow_array and matmul. Threads split sites only.
+!     col and der_in_col as in kernel_powers_rows: zeta_int <= 6 only.
+      implicit none
+      integer, intent(in) :: n_sites
+      integer, intent(in) :: n_sparse
+      integer, intent(in) :: zeta_int
+      integer, intent(in) :: n_der
+      real(dp), intent(in) :: kernels(1:n_sites, 1:n_sparse)
+      real(dp), intent(in) :: alphas(1:n_sparse)
+      logical, intent(in) :: do_der
+      logical, intent(in) :: scale_der
+      real(dp), intent(out) :: energies(1:n_sites)
+      real(dp), intent(inout) :: kernels_der(1:n_der, 1:n_sparse)
+      integer, intent(in), optional :: col(1:n_sparse)
+      logical, intent(in), optional :: der_in_col
+!     Rows per block: of the general powers, and of kernel_powers_rows.
+      integer, parameter :: nb = 128
+      integer, parameter :: nbw = 1024
+      real(dp) :: t(1:nb)
+      real(dp) :: ya(1:nb)
+      real(dp) :: yb(1:nb)
+      real(dp) :: e(1:nb)
+      integer :: i0
+      integer :: nc
+      integer :: i
+      integer :: l
+      integer :: ma
+      integer :: mb
+      integer :: mb0
+
+      if (zeta_int <= 6) then
+         !$omp parallel do default(none) schedule(static) &
+         !$omp shared(n_sites, n_sparse, n_der, zeta_int, kernels, alphas, do_der, scale_der, &
+         !$omp energies, kernels_der, col, der_in_col) &
+         !$omp private(i0)
+         do i0 = 1, n_sites, nbw
+            call kernel_powers_rows(n_sites, n_sparse, n_der, i0, min(i0 + nbw - 1, n_sites), &
+                                    zeta_int, kernels, alphas, do_der, scale_der, energies, &
+                                    kernels_der, col, der_in_col)
+         end do
+         !$omp end parallel do
+         return
+      end if
+      if (do_der) then
+         mb0 = zeta_int - 1
+      else
+         mb0 = 0
+      end if
+      !$omp parallel do default(none) schedule(static) &
+      !$omp shared(n_sites, n_sparse, zeta_int, mb0, kernels, alphas, do_der, scale_der, &
+      !$omp energies, kernels_der) &
+      !$omp private(i0, nc, i, l, ma, mb, t, ya, yb, e)
+      do i0 = 1, n_sites, nb
+         nc = min(nb, n_sites - i0 + 1)
+         e(1:nc) = 0.d0
+         do l = 1, n_sparse
+            ma = zeta_int
+            mb = mb0
+            do i = 1, nc
+               t(i) = kernels(i0 + i - 1, l)
+            end do
+            if (iand(ma, 1) == 1) then
+               ya(1:nc) = t(1:nc)
+            else
+               ya(1:nc) = 1.d0
+            end if
+            if (iand(mb, 1) == 1) then
+               yb(1:nc) = t(1:nc)
+            else
+               yb(1:nc) = 1.d0
+            end if
+!           mb < ma, so ma runs out last.
+            do
+               ma = ma/2
+               mb = mb/2
+               if (ma == 0) exit
+               do i = 1, nc
+                  t(i) = t(i)*t(i)
+               end do
+               if (iand(ma, 1) == 1) then
+                  do i = 1, nc
+                     ya(i) = ya(i)*t(i)
+                  end do
+               end if
+               if (iand(mb, 1) == 1) then
+                  do i = 1, nc
+                     yb(i) = yb(i)*t(i)
+                  end do
+               end if
+            end do
+            do i = 1, nc
+               e(i) = e(i) + ya(i)*alphas(l)
+            end do
+            if (do_der) then
+               if (scale_der) then
+                  do i = 1, nc
+                     kernels_der(i0 + i - 1, l) = yb(i)*alphas(l)
+                  end do
+               else
+                  do i = 1, nc
+                     kernels_der(i0 + i - 1, l) = yb(i)
+                  end do
+               end if
+            end if
+         end do
+         energies(i0:i0 + nc - 1) = e(1:nc)
+      end do
+      !$omp end parallel do
+   end subroutine soap_kernel_powers
 
    subroutine get_soap_energy_and_forces(soap, soap_der, delta, zeta0, e0, &
                                          n_neigh, neighbors_list, xyz, do_forces, do_timing, &
@@ -623,9 +1128,9 @@ contains
 !     instead of against soap_der, which is then not read.
       logical, intent(in), optional :: contract
       logical :: use_contract
-      real(dp), allocatable :: kernels(:, :)
-      real(dp), allocatable :: kernels_der(:, :)
-      real(dp), allocatable :: Qss(:, :)
+      real(dp), pointer, contiguous :: kernels(:, :)
+      real(dp), pointer, contiguous :: kernels_der(:, :)
+      real(dp), pointer, contiguous :: Qss(:, :)
       real(dp), allocatable :: Qs_copy(:, :)
       real(dp), allocatable :: this_Qss(:)
       real(dp), allocatable :: kernels_copy(:, :)
@@ -651,6 +1156,14 @@ contains
       integer :: k1
       integer :: k2
       logical :: is_zeta_int = .false.
+      logical :: fused
+      logical :: split
+      logical :: der_split
+      integer :: g
+      integer :: ng
+      real(dp), allocatable :: Sg(:, :)
+      real(dp), allocatable :: Qtmp(:, :)
+      real(dp) :: no_der(1:1)
 !    integer, allocatable :: neighbors_beg(:), neighbors_end(:)
 
       use_contract = .false.
@@ -674,25 +1187,81 @@ contains
       n_sites = size(soap, 2)
       n_sites0 = size(forces, 2)
 
+!   Positive integer zeta: energies and kernels_der (scaled by alphas when the
+!   force dgemm wants it) in one pass, without kernels_copy.
+      fused = is_zeta_int .and. zeta_int >= 1
+!   With a zero plan the kernels are in plan order, each group from its nonzero
+!   components only (build_zero_plan).
+      split = .false.
+      if (fused .and. zeta_int <= 6 .and. associated(zplan)) then
+         split = zplan%n_groups > 0 .and. associated(zplan%Qs_src, Qs)
+      end if
+      der_split = split .and. do_forces .and. n_sites < n_soap
+
 !   No clearing before a dgemm with beta = 0: it writes every element.
-      allocate (kernels(1:n_sites, 1:n_sparse))
-      allocate (kernels_copy(1:n_sites, 1:n_sparse))
-      if (n_sites > 0) then
+      call grow_buffer(kernels_buf, n_sites*n_sparse)
+      kernels(1:n_sites, 1:n_sparse) => kernels_buf(1:n_sites*n_sparse)
+      if (n_sites > 0 .and. split) then
+         if (zplan%n0 > 0) then
+            call dgemm("t", "n", n_sites, zplan%n0, n_soap, 1.d0, soap, n_soap, zplan%Qp, n_soap, &
+                       0.d0, kernels, n_sites)
+         end if
+         do g = 1, zplan%n_groups
+            associate (gr => zplan%g(g))
+               ng = gr%c1 - gr%c0 + 1
+               if (gr%leading) then
+                  call dgemm("t", "n", n_sites, ng, gr%nc, 1.d0, soap, n_soap, gr%Qg, gr%nc, 0.d0, &
+                             kernels(:, gr%c0:gr%c1), n_sites)
+               else
+                  allocate (Sg(1:gr%nc, 1:n_sites))
+                  Sg = soap(gr%comp, 1:n_sites)
+                  call dgemm("t", "n", n_sites, ng, gr%nc, 1.d0, Sg, gr%nc, gr%Qg, gr%nc, 0.d0, &
+                             kernels(:, gr%c0:gr%c1), n_sites)
+                  deallocate (Sg)
+               end if
+            end associate
+         end do
+      else if (n_sites > 0) then
          call dgemm("t", "n", n_sites, n_sparse, n_soap, 1.d0, soap, n_soap, Qs, n_soap, 0.d0, &
                     kernels, n_sites)
       end if
+      if (do_forces) then
+         call grow_buffer(kernels_der_buf, n_sites*n_sparse)
+         kernels_der(1:n_sites, 1:n_sparse) => kernels_der_buf(1:n_sites*n_sparse)
+      end if
+      if (split) then
+         if (do_forces) then
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .true., &
+                                    n_sites < n_soap, energies, n_sites, kernels_der, &
+                                    zplan%col, der_split)
+         else
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .false., &
+                                    .false., energies, 0, no_der, zplan%col, .false.)
+         end if
+      else if (fused) then
+         if (do_forces) then
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .true., &
+                                    n_sites < n_soap, energies, n_sites, kernels_der)
+         else
+            call soap_kernel_powers(n_sites, n_sparse, zeta_int, kernels, alphas, .false., &
+                                    .false., energies, 0, no_der)
+         end if
+      else if (is_zeta_int) then
 !   We copy the kernels because it makes the matmul() operation (WHICH SHOULD BY THE WAY BE WRITTEN
 !   USING LAPACK ROUTINES) a lot faster
-      if (is_zeta_int) then
+         allocate (kernels_copy(1:n_sites, 1:n_sparse))
          !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_copy, zeta_int) private(l)
          do l = 1, n_sparse
-            kernels_copy(:, l) = kernels(:, l)**zeta_int
+            call int_pow_array(kernels(:, l), zeta_int, kernels_copy(:, l))
          end do
          !$omp end parallel do
          energies = matmul(kernels_copy, alphas)
+         deallocate (kernels_copy)
       else
+         allocate (kernels_copy(1:n_sites, 1:n_sparse))
          kernels_copy = kernels**zeta
          energies = matmul(kernels_copy, alphas)
+         deallocate (kernels_copy)
       end if
       energies = delta**2*energies + e0
       if (do_timing) then
@@ -705,40 +1274,75 @@ contains
          if (do_timing) then
             call cpu_time(time1)
          end if
-         allocate (kernels_der(1:n_sites, 1:n_sparse))
-         allocate (Qss(1:n_sites, 1:n_soap))
-         allocate (Qs_copy(1:n_soap, 1:n_sparse))
+         call grow_buffer(Qss_buf, n_sites*n_soap)
+         Qss(1:n_sites, 1:n_soap) => Qss_buf(1:n_sites*n_soap)
          allocate (this_Qss(1:n_soap))
 
-         Qs_copy = Qs
-
 !        Each element is its own, so the sparse points run in parallel.
-         if (is_zeta_int) then
-            !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_der, zeta_int) private(l)
-            do l = 1, n_sparse
-               kernels_der(:, l) = kernels(:, l)**(zeta_int - 1)
-            end do
-            !$omp end parallel do
-         else
-            kernels_der = kernels**(zeta - 1.d0)
+         if (.not. fused) then
+            if (is_zeta_int) then
+               !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels, kernels_der, zeta_int) private(l)
+               do l = 1, n_sparse
+                  call int_pow_array(kernels(:, l), zeta_int - 1, kernels_der(:, l))
+               end do
+               !$omp end parallel do
+            else
+               kernels_der = kernels**(zeta - 1.d0)
+            end if
          end if
+!        alphas scale the smaller of kernels_der and Qs; Qs only through a copy.
          if (n_sites < n_soap) then
-            !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels_der, alphas) private(l)
-            do l = 1, n_sparse
-               kernels_der(:, l) = kernels_der(:, l)*alphas(l)
-            end do
-            !$omp end parallel do
+            if (.not. fused) then
+               !$omp parallel do default(none) schedule(static) shared(n_sparse, kernels_der, alphas) private(l)
+               do l = 1, n_sparse
+                  kernels_der(:, l) = kernels_der(:, l)*alphas(l)
+               end do
+               !$omp end parallel do
+            end if
+            if (n_sites > 0 .and. der_split) then
+!              kernels_der is in plan order: the full points against Qp, then
+!              each group against its nonzero components, added into Qss.
+               if (zplan%n0 > 0) then
+                  call dgemm("n", "t", n_sites, n_soap, zplan%n0, -zeta*delta**2, kernels_der, &
+                             n_sites, zplan%Qp, n_soap, 0.d0, Qss, n_sites)
+               else
+                  Qss = 0.d0
+               end if
+               do g = 1, zplan%n_groups
+                  associate (gr => zplan%g(g))
+                     ng = gr%c1 - gr%c0 + 1
+                     if (gr%leading) then
+                        call dgemm("n", "t", n_sites, gr%nc, ng, -zeta*delta**2, &
+                                   kernels_der(:, gr%c0:gr%c1), n_sites, gr%Qg, gr%nc, 1.d0, &
+                                   Qss, n_sites)
+                     else
+                        allocate (Qtmp(1:n_sites, 1:gr%nc))
+                        call dgemm("n", "t", n_sites, gr%nc, ng, -zeta*delta**2, &
+                                   kernels_der(:, gr%c0:gr%c1), n_sites, gr%Qg, gr%nc, 0.d0, &
+                                   Qtmp, n_sites)
+                        do k = 1, gr%nc
+                           Qss(:, gr%comp(k)) = Qss(:, gr%comp(k)) + Qtmp(:, k)
+                        end do
+                        deallocate (Qtmp)
+                     end if
+                  end associate
+               end do
+            else if (n_sites > 0) then
+               call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
+                          Qs, n_soap, 0.d0, Qss, n_sites)
+            end if
          else
+            allocate (Qs_copy(1:n_soap, 1:n_sparse))
             !$omp parallel do default(none) schedule(static) shared(n_sparse, Qs, Qs_copy, alphas) private(l)
             do l = 1, n_sparse
                Qs_copy(:, l) = Qs(:, l)*alphas(l)
             end do
             !$omp end parallel do
-         end if
-
-         if (n_sites > 0) then
-            call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
-                       Qs_copy, n_soap, 0.d0, Qss, n_sites)
+            if (n_sites > 0) then
+               call dgemm("n", "t", n_sites, n_soap, n_sparse, -zeta*delta**2, kernels_der, n_sites, &
+                          Qs_copy, n_soap, 0.d0, Qss, n_sites)
+            end if
+            deallocate (Qs_copy)
          end if
 
 ! EXPERIMENTAL CODE
@@ -818,9 +1422,10 @@ contains
       end if
 
 !   Wrap it up
-      deallocate (kernels, kernels_copy)
+      nullify (kernels)
       if (do_forces) then
-         deallocate (kernels_der, Qs_copy, Qss, this_Qss)
+         nullify (kernels_der, Qss)
+         deallocate (this_Qss)
       end if
 
       if (do_timing) then
@@ -1333,9 +1938,17 @@ contains
       real(dp), intent(out) :: forces(:, :)
       real(dp), intent(out) :: virial(1:3, 1:3)
 
-!     Pairs whose forces are held at once: 3 x n_sparse doubles each.
+      real(dp), pointer, contiguous :: gh(:, :)
+      real(dp), target, save :: null_gh(1:2, 0:0) = 0.d0
+      real(dp) :: tab_inv_h
+      integer :: tab_n
+      integer :: it
+      logical :: use_tab
+
+!     Pairs whose forces are held at once: 3 doubles each.
       integer, parameter :: block_pairs = 4096
-      real(dp), allocatable :: pforce(:, :, :)
+      real(dp), allocatable :: pforce(:, :)
+      real(dp), allocatable :: pref(:)
       real(dp) :: time1
       real(dp) :: time2
       real(dp) :: fcut
@@ -1343,6 +1956,13 @@ contains
       real(dp) :: dfcut
       real(dp) :: this_force(1:3)
       real(dp) :: e_site
+      real(dp) :: inv_s2
+      real(dp) :: r
+      real(dp) :: fscal
+      real(dp), allocatable :: rb(:)
+      real(dp), allocatable :: gs(:)
+      real(dp), allocatable :: hs(:)
+      integer, allocatable :: kb(:)
       integer, allocatable :: k_first(:)
       integer :: n_sparse
       integer :: i
@@ -1350,7 +1970,6 @@ contains
       integer :: k
       integer :: n_sites
       integer :: n_atom_pairs
-      integer :: s
       integer :: sp1
       integer :: sp2
       integer :: n_sites0
@@ -1360,6 +1979,8 @@ contains
       integer :: ie
       integer :: k0
       integer :: c
+      integer :: m
+      integer :: b
       real(dp) :: v
       logical, allocatable :: active(:)
 
@@ -1399,53 +2020,90 @@ contains
          k = k + n_neigh(i)
       end do
 
-!   Energy calculation. A site sums only its own pairs, so sites run in parallel.
+!   A pair adds fcut*G to the energy and -2*xyz/r*(fcut*H/sigma**2 + dfcut*G)
+!   to the force, G and H as in gap_2b_sums.
+      allocate (pref(1:n_sparse))
+      pref(1:n_sparse) = delta**2*alphas(1:n_sparse)*cutoff(1:n_sparse)
+      inv_s2 = 1.d0/sigma**2
+
+!   gh is shared in the parallel regions below, so it is associated even unused.
+      use_tab = .false.
+      gh => null_gh
+      tab_n = 0
+      tab_inv_h = 0.d0
+      if (interpolation_tables_on) then
+         call tab2b_get(rcut, delta, sigma, alphas, cutoff, Qs, it)
+         use_tab = tab2b(it)%ok
+         gh => tab2b(it)%gh
+         tab_n = tab2b(it)%n
+         tab_inv_h = tab2b(it)%inv_h
+      end if
+
+!   A site's pairs within the cutoff are summed together (gauss_sums_2b).
+      m = max(1, maxval(n_neigh))
+      allocate (rb(1:m), gs(1:m), hs(1:m), kb(1:m))
+
       energies = e0
-!   The sum is kept in a scalar: inside the parallel region energies is reached
+
+!   Energy only. A site sums only its own pairs, so sites run in parallel.
+!   The sums are kept in scalars: inside the parallel region energies is reached
 !   through a pointer the compiler cannot prove unaliased, and summing into it
 !   there stops the loop over s being vectorised, which changes the last digits.
-      !$omp parallel do default(none) schedule(dynamic, 64) &
-      !$omp shared(n_sites, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, rcut, buffer, pi, &
-      !$omp        n_sparse, delta, alphas, cutoff, Qs, sigma, energies) &
-      !$omp private(i, j, k, s, fcut, e_site)
-      do i = 1, n_sites
-         if (species(i) /= sp1 .and. species(i) /= sp2) then
-            cycle
-         end if
-         e_site = energies(i)
-         k = k_first(i) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
-            if ((species(i) == sp1 .and. neighbor_species(k) == sp2) .or. &
-                (species(i) == sp2 .and. neighbor_species(k) == sp1)) then
-               continue
-            else
+      if (.not. do_forces) then
+         !$omp parallel do default(none) schedule(dynamic, 64) &
+         !$omp shared(n_sites, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, rcut, buffer, pi, &
+         !$omp        n_sparse, pref, inv_s2, Qs, energies, use_tab, tab_n, tab_inv_h, gh) &
+         !$omp private(i, j, k, fcut, e_site, r, m, b, rb, gs, hs, kb)
+         do i = 1, n_sites
+            if (species(i) /= sp1 .and. species(i) /= sp2) then
                cycle
             end if
-            if (rjs(k) < rcut) then
-               if (rjs(k) < rcut - buffer) then
+            m = 0
+            k = k_first(i) + 1
+            do j = 2, n_neigh(i)
+               k = k + 1
+               if ((species(i) == sp1 .and. neighbor_species(k) == sp2) .or. &
+                   (species(i) == sp2 .and. neighbor_species(k) == sp1)) then
+                  continue
+               else
+                  cycle
+               end if
+               if (rjs(k) < rcut) then
+                  m = m + 1
+                  kb(m) = k
+                  rb(m) = rjs(k)
+               end if
+            end do
+            if (m == 0) then
+               cycle
+            end if
+            if (use_tab) then
+               call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+            else
+               call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+            end if
+            e_site = energies(i)
+            do b = 1, m
+               r = rb(b)
+               if (r < rcut - buffer) then
                   fcut = 1.d0
                else
-                  fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
+                  fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
                end if
-               do s = 1, n_sparse
-                  e_site = e_site + delta**2*alphas(s)*cutoff(s)*fcut* &
-                           dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)
-               end do
-            end if
+               e_site = e_site + fcut*gs(b)
+            end do
+            energies(i) = e_site
          end do
-         energies(i) = e_site
-      end do
-      !$omp end parallel do
+         !$omp end parallel do
+      end if
 
-!   Force calculation. A pair pushes only its own site, so sites run in
+!   Energies and forces. A pair adds to its own site only, so sites run in
 !   parallel. The virial is one sum over every pair, and each of its nine
 !   components is a running sum of its own: a block of sites at a time, each
-!   pair's forces are formed in parallel, then each component is summed by one
+!   pair's force is formed in parallel, then each component is summed by one
 !   thread in pair order, with the same expression as the serial loop, so the
 !   result does not depend on the thread count. With one thread the virial is
-!   summed as the forces are formed: storing them costs more memory traffic
-!   than computing them.
+!   summed as the forces are formed.
       if (do_forces) then
          forces = 0.d0
          virial = 0.d0
@@ -1454,6 +2112,7 @@ contains
                if (species(i) /= sp1 .and. species(i) /= sp2) then
                   cycle
                end if
+               m = 0
                k = k_first(i) + 1
                do j = 2, n_neigh(i)
                   k = k + 1
@@ -1464,47 +2123,63 @@ contains
                      cycle
                   end if
                   if (rjs(k) < rcut) then
-                     if (rjs(k) < rcut - buffer) then
-                        fcut = 1.d0
-                        dfcut = 0.d0
-                     else
-                        fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
-                        dfcut = pi/2.d0/buffer*dsin(pi*(rjs(k) - rcut + buffer)/buffer)
-                     end if
-                     do s = 1, n_sparse
-                        this_force(1:3) = -2.d0*delta**2*alphas(s)*cutoff(s)* &
-                                          dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)* &
-                                          xyz(1:3, k)/rjs(k)*((rjs(k) - Qs(s))/sigma**2*fcut + dfcut)
-                        forces(1:3, i) = forces(1:3, i) + this_force(1:3)
-                        do k1 = 1, 3
-                           do k2 = 1, 3
-                              virial(k1, k2) = virial(k1, k2) - 0.5d0*(this_force(k1)*xyz(k2, k) + this_force(k2)*xyz(k1, k))
-                           end do
-                        end do
-                     end do
+                     m = m + 1
+                     kb(m) = k
+                     rb(m) = rjs(k)
                   end if
                end do
+               if (m == 0) then
+                  cycle
+               end if
+               if (use_tab) then
+                  call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+               else
+                  call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+               end if
+               e_site = energies(i)
+               do b = 1, m
+                  k = kb(b)
+                  r = rb(b)
+                  if (r < rcut - buffer) then
+                     fcut = 1.d0
+                     dfcut = 0.d0
+                  else
+                     fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
+                     dfcut = pi/2.d0/buffer*dsin(pi*(r - rcut + buffer)/buffer)
+                  end if
+                  e_site = e_site + fcut*gs(b)
+                  fscal = -2.d0*(inv_s2*fcut*hs(b) + dfcut*gs(b))/r
+                  this_force(1:3) = fscal*xyz(1:3, k)
+                  forces(1:3, i) = forces(1:3, i) + this_force(1:3)
+                  do k1 = 1, 3
+                     do k2 = 1, 3
+                        virial(k1, k2) = virial(k1, k2) - 0.5d0*(this_force(k1)*xyz(k2, k) + this_force(k2)*xyz(k1, k))
+                     end do
+                  end do
+               end do
+               energies(i) = e_site
             end do
          else
-            allocate (pforce(1:3, 1:n_sparse, 1:max(block_pairs, maxval(n_neigh(1:n_sites)))))
-            allocate (active(1:size(pforce, 3)))
+            allocate (pforce(1:3, 1:max(block_pairs, maxval(n_neigh(1:n_sites)))))
+            allocate (active(1:size(pforce, 2)))
             ib = 1
             do while (ib <= n_sites)
                ie = ib
                do while (ie < n_sites)
-                  if (k_first(ie + 1) + n_neigh(ie + 1) - k_first(ib) > size(pforce, 3)) exit
+                  if (k_first(ie + 1) + n_neigh(ie + 1) - k_first(ib) > size(pforce, 2)) exit
                   ie = ie + 1
                end do
                k0 = k_first(ib)
                active(1:k_first(ie) + n_neigh(ie) - k0) = .false.
                !$omp parallel do default(none) schedule(dynamic, 16) &
                !$omp shared(ib, ie, k0, n_neigh, k_first, species, neighbor_species, sp1, sp2, rjs, xyz, rcut, buffer, &
-               !$omp        pi, n_sparse, delta, alphas, cutoff, Qs, sigma, forces, pforce, active) &
-               !$omp private(i, j, k, s, fcut, dfcut, this_force)
+               !$omp        pi, n_sparse, pref, inv_s2, Qs, forces, energies, pforce, active, use_tab, tab_n, tab_inv_h, gh) &
+               !$omp private(i, j, k, fcut, dfcut, this_force, e_site, r, fscal, m, b, rb, gs, hs, kb)
                do i = ib, ie
                   if (species(i) /= sp1 .and. species(i) /= sp2) then
                      cycle
                   end if
+                  m = 0
                   k = k_first(i) + 1
                   do j = 2, n_neigh(i)
                      k = k + 1
@@ -1515,28 +2190,43 @@ contains
                         cycle
                      end if
                      if (rjs(k) < rcut) then
-                        active(k - k0) = .true.
-                        if (rjs(k) < rcut - buffer) then
-                           fcut = 1.d0
-                           dfcut = 0.d0
-                        else
-                           fcut = (dcos(pi*(rjs(k) - rcut + buffer)/buffer) + 1.d0)/2.d0
-                           dfcut = pi/2.d0/buffer*dsin(pi*(rjs(k) - rcut + buffer)/buffer)
-                        end if
-                        do s = 1, n_sparse
-                           this_force(1:3) = -2.d0*delta**2*alphas(s)*cutoff(s)* &
-                                             dexp(-0.5d0*(rjs(k) - Qs(s))**2/sigma**2)* &
-                                             xyz(1:3, k)/rjs(k)*((rjs(k) - Qs(s))/sigma**2*fcut + dfcut)
-                           forces(1:3, i) = forces(1:3, i) + this_force(1:3)
-                           pforce(1:3, s, k - k0) = this_force(1:3)
-                        end do
+                        m = m + 1
+                        kb(m) = k
+                        rb(m) = rjs(k)
                      end if
                   end do
+                  if (m == 0) then
+                     cycle
+                  end if
+                  if (use_tab) then
+                     call gauss_sums_2b_tab(m, rb, tab_n, tab_inv_h, gh, gs, hs)
+                  else
+                     call gauss_sums_2b(n_sparse, m, rb, Qs, pref, inv_s2, gs, hs)
+                  end if
+                  e_site = energies(i)
+                  do b = 1, m
+                     k = kb(b)
+                     r = rb(b)
+                     active(k - k0) = .true.
+                     if (r < rcut - buffer) then
+                        fcut = 1.d0
+                        dfcut = 0.d0
+                     else
+                        fcut = (dcos(pi*(r - rcut + buffer)/buffer) + 1.d0)/2.d0
+                        dfcut = pi/2.d0/buffer*dsin(pi*(r - rcut + buffer)/buffer)
+                     end if
+                     e_site = e_site + fcut*gs(b)
+                     fscal = -2.d0*(inv_s2*fcut*hs(b) + dfcut*gs(b))/r
+                     this_force(1:3) = fscal*xyz(1:3, k)
+                     forces(1:3, i) = forces(1:3, i) + this_force(1:3)
+                     pforce(1:3, k - k0) = this_force(1:3)
+                  end do
+                  energies(i) = e_site
                end do
                !$omp end parallel do
                !$omp parallel do default(none) schedule(static, 1) &
-               !$omp shared(ib, ie, k0, n_neigh, k_first, n_sparse, pforce, active, xyz, virial) &
-               !$omp private(c, k1, k2, j, k, s, v)
+               !$omp shared(ib, ie, k0, n_neigh, k_first, pforce, active, xyz, virial) &
+               !$omp private(c, k1, k2, j, k, v)
                do c = 1, 9
                   k1 = (c - 1)/3 + 1
                   k2 = c - 3*(k1 - 1)
@@ -1546,9 +2236,7 @@ contains
                         cycle
                      end if
                      k = k0 + j
-                     do s = 1, n_sparse
-                        v = v - 0.5d0*(pforce(k1, s, j)*xyz(k2, k) + pforce(k2, s, j)*xyz(k1, k))
-                     end do
+                     v = v - 0.5d0*(pforce(k1, j)*xyz(k2, k) + pforce(k2, j)*xyz(k1, k))
                   end do
                   virial(k1, k2) = v
                end do
@@ -1560,7 +2248,7 @@ contains
 !     Half contribution to the virial for pair potentials
          virial = 0.5d0*virial
       end if
-      deallocate (k_first)
+      deallocate (k_first, pref, rb, gs, hs, kb)
 
       if (do_timing) then
          call cpu_time(time2)
@@ -1573,6 +2261,78 @@ contains
       end if
 
    end subroutine
+
+   pure subroutine pol_sums_3b(n, m, q1, q2, q3, Qs, pref, is2, s0, g1, g2, g3)
+!     The pol kernel sums of site_triplets for m triplets, vectorised over the
+!     triplets so each sums in s order. Past the support 1 - r is clamped to 0:
+!     the sums start at +0, so adding those terms changes nothing.
+      implicit none
+      integer, intent(in) :: n
+      integer, intent(in) :: m
+      real(dp), intent(in) :: q1(m)
+      real(dp), intent(in) :: q2(m)
+      real(dp), intent(in) :: q3(m)
+      real(dp), intent(in) :: Qs(:, :)
+      real(dp), intent(in) :: pref(n)
+      real(dp), intent(in) :: is2(3)
+      real(dp), intent(out) :: s0(m)
+      real(dp), intent(out) :: g1(m)
+      real(dp), intent(out) :: g2(m)
+      real(dp), intent(out) :: g3(m)
+
+      real(dp) :: qs1
+      real(dp) :: qs2
+      real(dp) :: qs3
+      real(dp) :: is21
+      real(dp) :: is22
+      real(dp) :: is23
+      real(dp) :: pr
+      real(dp) :: pr20
+      real(dp) :: x1
+      real(dp) :: x2
+      real(dp) :: x3
+      real(dp) :: d1
+      real(dp) :: d2
+      real(dp) :: d3
+      real(dp) :: rr
+      real(dp) :: omr
+      real(dp) :: o3
+      real(dp) :: kd
+      integer :: s
+      integer :: b
+
+      s0(1:m) = 0.d0
+      g1(1:m) = 0.d0
+      g2(1:m) = 0.d0
+      g3(1:m) = 0.d0
+      is21 = is2(1)
+      is22 = is2(2)
+      is23 = is2(3)
+      do s = 1, n
+         qs1 = Qs(s, 1)
+         qs2 = Qs(s, 2)
+         qs3 = Qs(s, 3)
+         pr = pref(s)
+         pr20 = -20.d0*pr
+         !$omp simd private(x1, x2, x3, d1, d2, d3, rr, omr, o3, kd)
+         do b = 1, m
+            x1 = q1(b) - qs1
+            x2 = q2(b) - qs2
+            x3 = q3(b) - qs3
+            d1 = x1*is21
+            d2 = x2*is22
+            d3 = x3*is23
+            rr = dsqrt(x1*d1 + x2*d2 + x3*d3)
+            omr = max(1.d0 - rr, 0.d0)
+            o3 = omr*omr*omr
+            s0(b) = s0(b) + pr*(o3*omr*(4.d0*rr + 1.d0))
+            kd = pr20*o3
+            g1(b) = g1(b) + kd*d1
+            g2(b) = g2(b) + kd*d2
+            g3(b) = g3(b) + kd*d3
+         end do
+      end do
+   end subroutine pol_sums_3b
 
    subroutine get_core_pot_energy_and_forces(rjs, xyz, x, V, yp1, ypn, dVdx2, n_neigh, do_forces, do_timing, species, &
                                              neighbor_species, species1, species2, species_types, energies, forces, &
@@ -1808,15 +2568,29 @@ contains
 
 !     Triplets whose forces and virial terms are held at once.
       integer, parameter :: block_triplets = 32768
+!     Triplets per call of pol_sums_3b.
+      integer, parameter :: chunk_3b = 64
       real(dp), allocatable :: pref(:)
+      real(dp) :: s2(1:3)
+      real(dp) :: is2(1:3)
 !     Per triplet: the forces on its three atoms, and the two virial sums.
       real(dp), allocatable :: tforce(:, :, :)
       real(dp), allocatable :: tvir(:, :, :)
+!     With the pol kernel, per triplet: its descriptor and its kernel sums.
+      real(dp), allocatable :: tq1(:)
+      real(dp), allocatable :: tq2(:)
+      real(dp), allocatable :: tq3(:)
+      real(dp), allocatable :: ts0(:)
+      real(dp), allocatable :: tg1(:)
+      real(dp), allocatable :: tg2(:)
+      real(dp), allocatable :: tg3(:)
       real(dp) :: time1
       real(dp) :: time2
       real(dp) :: pi
       integer, allocatable :: tatom(:, :)
       integer, allocatable :: k_first(:)
+      integer, allocatable :: near_k(:)
+      integer, allocatable :: near_n(:)
       integer, allocatable :: n_trip(:)
       integer, allocatable :: t_first(:)
       integer :: n_sparse
@@ -1833,6 +2607,10 @@ contains
       integer :: k4
       integer :: ib
       integer :: ie
+      integer :: nt
+      integer :: tb
+      integer :: te
+      logical :: batch_pol
 
       if (do_timing) then
          call cpu_time(time1)
@@ -1870,6 +2648,8 @@ contains
 
       allocate (pref(1:n_sparse))
       pref(1:n_sparse) = 2.d0*delta**2*alphas(1:n_sparse)*cutoff(1:n_sparse)
+      s2(1:3) = sigma(1:3)**2
+      is2(1:3) = 1.d0/s2(1:3)
 
       allocate (k_first(1:n_sites))
       k = 0
@@ -1877,6 +2657,9 @@ contains
          k_first(i) = k
          k = k + n_neigh(i)
       end do
+!   Site i's in-range neighbours in near_k(k_first(i)+1:): threads write disjoint parts.
+      allocate (near_k(1:n_atom_pairs))
+      allocate (near_n(1:n_sites))
 
 !   A site's energy is its own, so sites run in parallel. The forces of a
 !   triplet land on three atoms, and the virial is one sum over all of them:
@@ -1888,7 +2671,8 @@ contains
          !$omp parallel do default(none) schedule(dynamic, 64) shared(n_sites) private(i, t)
          do i = 1, n_sites
             t = 0
-            call site_triplets(i, t)
+            call near_neighbors(i)
+            call site_triplets(i, t, 0)
          end do
          !$omp end parallel do
       else
@@ -1898,6 +2682,7 @@ contains
          allocate (t_first(1:n_sites))
          !$omp parallel do default(none) schedule(dynamic, 64) shared(n_sites, n_trip) private(i)
          do i = 1, n_sites
+            call near_neighbors(i)
             n_trip(i) = count_triplets(i)
          end do
          !$omp end parallel do
@@ -1905,6 +2690,12 @@ contains
          allocate (tforce(1:3, 1:3, 1:t))
          allocate (tvir(1:9, 1:2, 1:t))
          allocate (tatom(1:3, 1:t))
+!     pol kernel: site_triplets stores each triplet's descriptor (phase 1),
+!     pol_sums_3b sums over the sparse points, site_triplets reads them (phase 2).
+         batch_pol = kernel_type == "pol"
+         if (batch_pol) then
+            allocate (tq1(1:t), tq2(1:t), tq3(1:t), ts0(1:t), tg1(1:t), tg2(1:t), tg3(1:t))
+         end if
          ib = 1
          do while (ib <= n_sites)
             ie = ib
@@ -1919,13 +2710,34 @@ contains
                t_first(i) = t
                t = t + n_trip(i)
             end do
-            !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first) private(i, t)
+            nt = t_first(ie) + n_trip(ie)
+            if (batch_pol) then
+               !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first) private(i, t)
+               do i = ib, ie
+                  t = t_first(i)
+                  call site_triplets(i, t, 1)
+               end do
+               !$omp end parallel do
+               !$omp parallel do default(none) schedule(static) &
+               !$omp shared(nt, n_sparse, Qs, pref, is2, tq1, tq2, tq3, ts0, tg1, tg2, tg3) private(tb, te)
+               do tb = 1, nt, chunk_3b
+                  te = min(tb + chunk_3b - 1, nt)
+                  call pol_sums_3b(n_sparse, te - tb + 1, tq1(tb:te), tq2(tb:te), tq3(tb:te), Qs, pref, is2, &
+                                   ts0(tb:te), tg1(tb:te), tg2(tb:te), tg3(tb:te))
+               end do
+               !$omp end parallel do
+            end if
+            !$omp parallel do default(none) schedule(dynamic, 16) shared(ib, ie, t_first, batch_pol) private(i, t)
             do i = ib, ie
                t = t_first(i)
-               call site_triplets(i, t)
+               if (batch_pol) then
+                  call site_triplets(i, t, 2)
+               else
+                  call site_triplets(i, t, 0)
+               end if
             end do
             !$omp end parallel do
-            do t = 1, t_first(ie) + n_trip(ie)
+            do t = 1, nt
                forces(1:3, tatom(1, t)) = forces(1:3, tatom(1, t)) + tforce(1:3, 1, t)
                forces(1:3, tatom(2, t)) = forces(1:3, tatom(2, t)) + tforce(1:3, 2, t)
                forces(1:3, tatom(3, t)) = forces(1:3, tatom(3, t)) + tforce(1:3, 3, t)
@@ -1940,9 +2752,12 @@ contains
             ib = ie + 1
          end do
          deallocate (n_trip, t_first, tforce, tvir, tatom)
+         if (batch_pol) then
+            deallocate (tq1, tq2, tq3, ts0, tg1, tg2, tg3)
+         end if
       end if
 
-      deallocate (pref, k_first)
+      deallocate (pref, k_first, near_k, near_n)
 
       if (do_timing) then
          call cpu_time(time2)
@@ -1956,13 +2771,30 @@ contains
 
    contains
 
+!     Site i's neighbours of species sp1 or sp2 inside rcut, in list order: the
+!     only ones a triplet can have.
+      subroutine near_neighbors(i)
+         integer, intent(in) :: i
+         integer :: k
+         integer :: nn
+
+         nn = 0
+         if (species(i) == sp0) then
+            do k = k_first(i) + 2, k_first(i) + n_neigh(i)
+               if (rjs(k) < rcut .and. (neighbor_species(k) == sp1 .or. neighbor_species(k) == sp2)) then
+                  nn = nn + 1
+                  near_k(k_first(i) + nn) = k
+               end if
+            end do
+         end if
+         near_n(i) = nn
+      end subroutine near_neighbors
+
 !     The triplets site_triplets gives forces to, counted the same way.
       integer function count_triplets(i)
          integer, intent(in) :: i
-         real(dp) :: r12
-         real(dp) :: r13
-         integer :: j
-         integer :: j2
+         integer :: a
+         integer :: b
          integer :: k
          integer :: k2
 
@@ -1973,24 +2805,12 @@ contains
          if (kernel_type /= "exp" .and. kernel_type /= "pol") then
             return
          end if
-         k = k_first(i) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
-            r12 = rjs(k)
-            if ((neighbor_species(k) /= sp1 .and. neighbor_species(k) /= sp2) .or. r12 > rcut) then
-               cycle
-            end if
-            k2 = k
-            do j2 = j + 1, n_neigh(i)
-               k2 = k2 + 1
-               r13 = rjs(k2)
-               if (((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
-                    (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) .and. r13 < rcut) then
-                  continue
-               else
-                  cycle
-               end if
-               if (r12 < rcut .and. r13 < rcut) then
+         do a = 1, near_n(i)
+            k = near_k(k_first(i) + a)
+            do b = a + 1, near_n(i)
+               k2 = near_k(k_first(i) + b)
+               if ((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
+                   (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) then
                   count_triplets = count_triplets + 1
                end if
             end do
@@ -1999,9 +2819,12 @@ contains
 
 !     Site i's triplets: its energy, and with forces each triplet's terms in
 !     slots t+1, t+2, ... The scratch arrays are local, so threads share none.
-      subroutine site_triplets(i, t)
+!     phase 0 sums over the sparse points here, 1 stores descriptors only, 2
+!     reads pol_sums_3b's sums.
+      subroutine site_triplets(i, t, phase)
          integer, intent(in) :: i
          integer, intent(inout) :: t
+         integer, intent(in) :: phase
          real(dp) :: fcut
          real(dp) :: r12
          real(dp) :: r13
@@ -2021,53 +2844,67 @@ contains
          real(dp) :: xyz12_red(1:3)
          real(dp) :: xyz13_red(1:3)
          real(dp) :: xyz23_red(1:3)
-         real(dp) :: r(1:n_sparse)
-         real(dp) :: drdq(1:n_sparse, 1:3)
-         real(dp) :: kernel(1:n_sparse)
-         real(dp) :: drdx1(1:n_sparse, 1:3)
-         real(dp) :: drdx2(1:n_sparse, 1:3)
-         real(dp) :: drdx3(1:n_sparse, 1:3)
-         real(dp) :: kernel_der(1:n_sparse)
-         integer :: j
-         integer :: j2
+         real(dp) :: d1
+         real(dp) :: d2
+         real(dp) :: d3
+         real(dp) :: x1
+         real(dp) :: x2
+         real(dp) :: x3
+         real(dp) :: o3
+         real(dp) :: rr
+         real(dp) :: omr
+         real(dp) :: kd
+         real(dp) :: w
+         real(dp) :: s0
+         real(dp) :: g1
+         real(dp) :: g2
+         real(dp) :: g3
+         real(dp) :: c
+         integer :: a
+         integer :: b
          integer :: k
          integer :: k2
          integer :: i3
          integer :: j3
          integer :: k3
          integer :: l
+         integer :: s
 
          if (species(i) /= sp0) then
             return
          end if
          k = k_first(i) + 1
          i3 = mod(neighbors_list(k) - 1, n_sites0) + 1
-         do j = 2, n_neigh(i)
-            k = k + 1
+         do a = 1, near_n(i)
+            k = near_k(k_first(i) + a)
             r12 = rjs(k)
-            if ((neighbor_species(k) /= sp1 .and. neighbor_species(k) /= sp2) .or. r12 > rcut) then
-               cycle
-            end if
             j3 = mod(neighbors_list(k) - 1, n_sites0) + 1
             xyz12 = xyz(1:3, k)
             xyz12_red = xyz12/r12
-            k2 = k
-            do j2 = j + 1, n_neigh(i)
-               k2 = k2 + 1
+            do b = a + 1, near_n(i)
+               k2 = near_k(k_first(i) + b)
                r13 = rjs(k2)
-               if (((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
-                    (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) .and. r13 < rcut) then
+               if ((neighbor_species(k) == sp1 .and. neighbor_species(k2) == sp2) .or. &
+                   (neighbor_species(k) == sp2 .and. neighbor_species(k2) == sp1)) then
                   continue
                else
                   cycle
                end if
-               k3 = mod(neighbors_list(k2) - 1, n_sites0) + 1
                xyz13 = xyz(1:3, k2)
-               xyz13_red = xyz13/r13
                xyz23 = xyz13 - xyz12
                r23 = dsqrt(sum(xyz23**2))
-               xyz23_red = xyz23/r23
                if (r12 < rcut .and. r13 < rcut) then
+!           The same slots, in the same order, as store_triplet fills in phase 2.
+                  if (phase == 1) then
+                     t = t + 1
+                     tq1(t) = r12 + r13
+                     tq2(t) = (r12 - r13)**2
+                     tq3(t) = r23
+                     cycle
+                  end if
+                  k3 = mod(neighbors_list(k2) - 1, n_sites0) + 1
+                  xyz13_red = xyz13/r13
+                  xyz23_red = xyz23/r23
                   if (r12 < rcut - buffer) then
                      fcut12 = 1.d0
                      dfcut12(1:3) = 0.d0
@@ -2086,72 +2923,62 @@ contains
                   dfcut(1:3) = fcut12*dfcut13(1:3) + fcut13*dfcut12(1:3)
 !           This builds the actual descriptor
                   q = [r12 + r13, (r12 - r13)**2, r23]
-!           This gets the Euclidean distance between q and all the qs
-                  r(1:n_sparse) = (q(1) - Qs(1:n_sparse, 1))**2/sigma(1)**2
-                  r(1:n_sparse) = r(1:n_sparse) + (q(2) - Qs(1:n_sparse, 2))**2/sigma(2)**2
-                  r(1:n_sparse) = r(1:n_sparse) + (q(3) - Qs(1:n_sparse, 3))**2/sigma(3)**2
-                  r(1:n_sparse) = dsqrt(r(1:n_sparse))
-!           This gets the derivatives of the distances wrt the descriptors (the 1/r factor is not included)
-                  if (do_forces) then
-                     drdq(1:n_sparse, 1) = (q(1) - Qs(1:n_sparse, 1))/sigma(1)**2
-                     drdq(1:n_sparse, 2) = (q(2) - Qs(1:n_sparse, 2))/sigma(2)**2
-                     drdq(1:n_sparse, 3) = (q(3) - Qs(1:n_sparse, 3))/sigma(3)**2
-                  end if
-!           Evaluate the kernels
-                  if (kernel_type == "exp") then
-!             This kernel already contains the prefactor
-                     kernel(1:n_sparse) = pref(1:n_sparse)*dexp(-0.5d0*r(1:n_sparse)**2)
-                     energies(i) = energies(i) + fcut*sum(kernel(1:n_sparse))
-                     if (do_forces) then
-                        force1 = 0.d0
-                        force2 = 0.d0
-                        force3 = 0.d0
-                        do l = 1, 3
-!                 For atom 1
-                           drdx1(1:n_sparse, l) = drdq(1:n_sparse, 1)*(xyz12_red(l) + xyz13_red(l)) &
-                                                  + drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*(xyz12_red(l) - xyz13_red(l))
-!                 For atom 2
-                           drdx2(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz12_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*xyz12_red(l) &
-                                                  + drdq(1:n_sparse, 3)*xyz23_red(l)
-!                 For atom 3
-                           drdx3(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r13 - r12)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 3)*xyz23_red(l)
-                           force1(l) = -sum(kernel(1:n_sparse)*(dfcut(l) + fcut*drdx1(1:n_sparse, l)))
-                           force2(l) = -sum(kernel(1:n_sparse)*(-fcut13*dfcut12(l) + fcut*drdx2(1:n_sparse, l)))
-                           force3(l) = -sum(kernel(1:n_sparse)*(-fcut12*dfcut13(l) + fcut*drdx3(1:n_sparse, l)))
+!           The forces are linear in the kernel sum s0 and the sums g_a of the
+!           kernel derivative times dr/dq_a; pol is cov_pp for d = 3, q = 1.
+                  if (kernel_type == "exp" .or. kernel_type == "pol") then
+                     s0 = 0.d0
+                     g1 = 0.d0
+                     g2 = 0.d0
+                     g3 = 0.d0
+                     if (phase == 2) then
+                        s0 = ts0(t + 1)
+                        g1 = tg1(t + 1)
+                        g2 = tg2(t + 1)
+                        g3 = tg3(t + 1)
+                     else if (kernel_type == "pol") then
+!             (-4(1-r)^3(4r+1) + 4(1-r)^4)/r = -20(1-r)^3, and d_a = 0 at r = 0.
+                        do s = 1, n_sparse
+                           x1 = q(1) - Qs(s, 1)
+                           x2 = q(2) - Qs(s, 2)
+                           x3 = q(3) - Qs(s, 3)
+                           d1 = x1*is2(1)
+                           d2 = x2*is2(2)
+                           d3 = x3*is2(3)
+                           rr = dsqrt(x1*d1 + x2*d2 + x3*d3)
+                           if (rr >= 1.d0) cycle
+                           omr = 1.d0 - rr
+                           o3 = omr*omr*omr
+                           s0 = s0 + pref(s)*(o3*omr*(4.d0*rr + 1.d0))
+                           kd = -20.d0*pref(s)*o3
+                           g1 = g1 + kd*d1
+                           g2 = g2 + kd*d2
+                           g3 = g3 + kd*d3
                         end do
-                        call store_triplet(t, i3, j3, k3, force1, force2, force3, xyz12, xyz13)
+                     else
+!             The exp kernel's derivative is -kernel
+                        do s = 1, n_sparse
+                           d1 = (q(1) - Qs(s, 1))/s2(1)
+                           d2 = (q(2) - Qs(s, 2))/s2(2)
+                           d3 = (q(3) - Qs(s, 3))/s2(3)
+                           rr = dsqrt((q(1) - Qs(s, 1))**2/s2(1) + (q(2) - Qs(s, 2))**2/s2(2) &
+                                      + (q(3) - Qs(s, 3))**2/s2(3))
+                           w = pref(s)*dexp(-0.5d0*rr**2)
+                           s0 = s0 + w
+                           g1 = g1 - w*d1
+                           g2 = g2 - w*d2
+                           g3 = g3 - w*d3
+                        end do
                      end if
-                  else if (kernel_type == "pol") then
-!             This kernel already contains the prefactor
-                     kernel(1:n_sparse) = pref(1:n_sparse)*cov_pp(r(1:n_sparse), 3, 1)
-                     energies(i) = energies(i) + fcut*sum(kernel(1:n_sparse))
+                     energies(i) = energies(i) + fcut*s0
                      if (do_forces) then
-                        force1 = 0.d0
-                        force2 = 0.d0
-                        force3 = 0.d0
-!               This derivative contains the 1/r term
-                        kernel_der(1:n_sparse) = pref(1:n_sparse)*cov_pp_der(r(1:n_sparse), 3, 1)
+                        c = 2.d0*(r12 - r13)
                         do l = 1, 3
-!                 For atom 1
-                           drdx1(1:n_sparse, l) = drdq(1:n_sparse, 1)*(xyz12_red(l) + xyz13_red(l)) &
-                                                  + drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*(xyz12_red(l) - xyz13_red(l))
-!                 For atom 2
-                           drdx2(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz12_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r12 - r13)*xyz12_red(l) &
-                                                  + drdq(1:n_sparse, 3)*xyz23_red(l)
-!                 For atom 3
-                           drdx3(1:n_sparse, l) = -drdq(1:n_sparse, 1)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 2)*2.d0*(r13 - r12)*xyz13_red(l) &
-                                                  - drdq(1:n_sparse, 3)*xyz23_red(l)
-                           force1(l) = -sum(kernel(1:n_sparse)*dfcut(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx1(1:n_sparse, l))
-                           force2(l) = -sum(-kernel(1:n_sparse)*fcut13*dfcut12(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx2(1:n_sparse, l))
-                           force3(l) = -sum(-kernel(1:n_sparse)*fcut12*dfcut13(l) &
-                                            - kernel_der(1:n_sparse)*fcut*drdx3(1:n_sparse, l))
+                           force1(l) = -(s0*dfcut(l) - fcut*(g1*(xyz12_red(l) + xyz13_red(l)) &
+                                                             + g2*c*(xyz12_red(l) - xyz13_red(l))))
+                           force2(l) = -(-s0*fcut13*dfcut12(l) - fcut*(-g1*xyz12_red(l) - g2*c*xyz12_red(l) &
+                                                                       + g3*xyz23_red(l)))
+                           force3(l) = -(-s0*fcut12*dfcut13(l) - fcut*(-g1*xyz13_red(l) + g2*c*xyz13_red(l) &
+                                                                       - g3*xyz23_red(l)))
                         end do
                         call store_triplet(t, i3, j3, k3, force1, force2, force3, xyz12, xyz13)
                      end if

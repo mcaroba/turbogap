@@ -661,7 +661,7 @@ every input position by 1e-9 A and compare the host with itself.
 
 | case | device needs | 1e-9 A shift needs | tolerance set |
 |---|---|---|---|
-| `relax_gd` | 1e-5 | 5e-5 | 2e-5 |
+| `relax_gd` | 3e-5 (1e-5 before issue 22) | 5e-5 | 5e-5 |
 | `relax_gd_box` | 1e-5 | 2e-5 | 2e-5 |
 | `relax_gd_box_ortho` | 5e-5 | 1e-4 | 1e-4 |
 | `relax_gd_box_sheared` | 5e-5 | 5e-5 | 1e-4 |
@@ -920,3 +920,55 @@ unless asked, and `mad_sf_matrix` aborted out of memory with defaults. It
 defaults to 0.8 now, as `mem_fraction` does on the host. The device path also
 overwrote an explicit `max_Gbytes_per_process`, which the keyword's own
 documentation says it does not do; an explicit value is kept now, as on the host.
+
+---
+
+## 22. The frozen baseline was stale again: master's own changes, then the CPU speedups — RESOLVED by re-baselining
+
+**Measured** 2026-12-23 from a fresh clone on alt. Master `5229af6` already
+fails all 13 `REFERENCE=baseline` cases against `85b3a33`. Three of its commits
+account for that, found by running `co_predict`, `xps_predict`, `vdw_mbd`,
+`co_md` and `relax_gd` along the first-parent line and comparing every per-atom
+number and energy field:
+
+| commit | what changed | effect against `85b3a33` |
+|---|---|---|
+| `41db6d8` 2026-10-01 | virial and stress written `1X,F15.7`, was `F16.8` | every case writing them; single points differ in nothing else, by the 5e-8 of rounding to seven decimals |
+| `a601443` 2026-10-30 | `energy_xps` (squared_diff) shared over the spectrum's sites; each site used to carry all of it | `xps_mad_*` E_exp 1081.28 -> 2.11 eV over 512 sites, E_pot with it, forces and positions to 6e-8 over all frames; `gcmc_xps` accepts a different move at step 3 |
+| `fd0b2f6` 2026-11-19, merge `8581780` | SOAP forces contracted against the expansion | single points byte-identical; trajectories drift, `co_md` 1e-6, `relax_gd` 8.6e-6 |
+
+By `fd0b2f6`'s own message, `bc2407a` (force families summed before the
+replicated reduce) also moves `xps_mad_diamond_mpi2`. `xps_mad_diamond`'s
+`case.conf` still describes E_exp as n_sites gamma D^2 / 2, from before
+`a601443`.
+
+The CPU speedups (perf/cpu-gpu-speedups) move the host further, each commit by
+reordering a sum. Every commit's host build against its parent's: of the 36 that
+change code, three move the single points and five the `co_md` and `relax_gd`
+trajectories; the other 31 are bit-identical on all four.
+
+| commit | what moves | `co_predict` worst | `xps_predict` worst | trajectories |
+|---|---|---|---|---|
+| `4ad858f` 2b Gaussian sums vectorised, exp written out | `energy_2b` 3.6e-12 relative | 2e-7 (virial) | 1e-7 | both |
+| `94ba15f` 3b pol sums vectorised over triplets | full precision only | identical | identical | both |
+| `e941fac` force dgemm without the sparse points' zeros | forces | 1e-8 | identical | `co_md` |
+| `7148ac4` soap_turbo radial, angular and contraction | full precision only | identical | identical | both |
+| `66a6970` pair angles' sines and cosines from the pair vector | `energy_soap`, forces | 1e-8 | 1e-8 | both |
+
+The whole branch against master: single points 2e-7 at most, `co_md` 1.9e-5
+and `xps_mad_diamond` 1.1e-4 (both the pressure), `relax_gd` 5.9e-2 (pressure,
+1.6e-5 relative at step 13). At frame 0 the differences are round-off (`co_md`
+pressure 6e-12 relative, `relax_gd` 5e-11). `relax_gd`'s 1.6e-5 stays inside
+the 5e-5 its `case.conf` records for a 1e-9 A shift of the input positions on
+the host alone.
+
+On the device, `relax_gd` needs 3e-5 against the host in each of three runs,
+where master's device build needs 1e-5; the 1e-9 A control needs 5e-5 on both
+host builds. Its `GPU_RTOL` and `GPU_ATOL` go from 2e-5 to 5e-5, one step above
+the device's worst as 13d sets them.
+
+**Resolved 2026-12-23 by re-baselining** at the branch tip `dad5f1a`, soap_turbo
+`e0b8072`. It retires a format change, an energy fix that `tests/xps_fd` checks
+against finite differences, and reordered sums measured to the commit. The
+golden cases are not touched here: master already fails them, before the
+branch, on both machines checked.

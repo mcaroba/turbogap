@@ -13,6 +13,11 @@ HOP_ROOT ?= $(CURDIR)/src/hop
 export HOP_ROOT
 
 include makefiles/Makefile.$(TURBOGAP_ARCH)
+# gfortran fuses d + t**2 into an FMA on aarch64, not on baseline x86-64; the
+# device kernels that reproduce the host's pair geometry and list do the same.
+ifeq ($(shell uname -m),aarch64)
+  CU += -DTG_HOST_FMA
+endif
 
 # Which soap_turbo checkout the SOAP routines come from. The CPU and GPU lines
 # are separate submodules: their get_soap signatures differ (the GPU one takes
@@ -274,7 +279,7 @@ ifeq ($(GPU),1)
 # interatomic potential and mad_* the experimental-data path.
   SRC_CUDA := gpu_memory.cu gpu_blas.cu gpu_scan.cu \
               gap_predict.cu gap_soap_radial.cu gap_soap_radial_operator.cu gap_soap_angular.cu \
-              gap_soap_descriptor.cu gap_soap_forces.cu gap_2b.cu \
+              gap_soap_descriptor.cu gap_soap_forces.cu gap_2b.cu gap_pair_geometry.cu gap_soap_batch.cu gap_neighbors.cu \
               mad_pdf.cu mad_xrd.cu mad_electrostatics.cu gpu_scatter.cu gap_mbd.cu gap_mbd_nl.cu
 # gap_3b stays .cc, and so is compiled by $(CC) rather than $(CU), because it
 # needs -std=c++20 for <numbers> and <bit>; only $(CC) passes it.
@@ -289,7 +294,7 @@ else
   SRC_CC :=
 endif
 
-SRC := printing.f90 error.f90 turbogap_comm.f90 fingerprint.f90 read_utils.f90 nvtx.f90 timing.f90 misc.f90 threads.f90 electrostatics.f90 constants.f90 gle.f90 ipi_socket.f90 ipi_driver.f90 mad_ir.f90 mad_ir_xl.f90 ir_fft.f90 ir_fft_io.f90 nonneg_leastsq.f90 splines.f90 elements.f90 topology.f90 types.f90 $(GPU_CONTEXT) neighbors.f90 neighbors_skin.f90 gap.f90 vdw.f90 mbd_nl.f90		\
+SRC := printing.f90 error.f90 turbogap_comm.f90 fingerprint.f90 read_utils.f90 nvtx.f90 timing.f90 misc.f90 threads.f90 electrostatics.f90 constants.f90 gle.f90 ipi_socket.f90 ipi_driver.f90 mad_ir.f90 mad_ir_xl.f90 ir_fft.f90 ir_fft_io.f90 nonneg_leastsq.f90 splines.f90 elements.f90 topology.f90 types.f90 $(GPU_CONTEXT) neighbors.f90 neighbors_skin.f90 gap_2b_sums.f90 gap.f90 vdw.f90 mbd_nl.f90		\
 	local_properties.f90 exp_utils.f90  xyz.f90 md.f90 ir_auxiliary_dynamics.f90 mc.f90 read_files.f90	\
 	$(GAP_BACKEND) gap_interface.f90 mpi.f90 exp_interface.f90 turbogap_exp.f90 turbogap_md.f90 turbogap_vdw.f90 turbogap_estat.f90 turbogap_setup.f90 turbogap_structure.f90 domain_legacy.f90 turbogap_domain.f90 turbogap_results.f90 turbogap_loop.f90 turbogap_output.f90 turbogap_ir.f90 turbogap_soap.f90 turbogap_sampling.f90 turbogap_evaluate.f90
 

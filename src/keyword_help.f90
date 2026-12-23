@@ -898,6 +898,15 @@ contains
          write (*, '(A)') ''
       end if
       if (every .or. .not. gap_only) then
+         write (*, '(A)') '  interpolation_tables                 [logical, default false]'
+         write (*, '(A)') '      Interpolate the distance_2b sums, and on the GPU the poly3gauss SOAP'
+         write (*, '(A)') '      radial expansion of non-central pairs, from tables in r built once'
+         write (*, '(A)') '      per descriptor and checked against the exact values (2b: 1e-10 of'
+         write (*, '(A)') '      the largest; radial: 1e-8 per interval). Results move by ~1e-8'
+         write (*, '(A)') '      relative.'
+         write (*, '(A)') ''
+      end if
+      if (every .or. .not. gap_only) then
          write (*, '(A)') '  max_opt_step                         [real, default 0.1, A]'
          write (*, '(A)') '      Largest distance any atom may move in one gradient-descent step. The'
          write (*, '(A)') '      step size is chosen so that the biggest displacement equals this.'
