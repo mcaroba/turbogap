@@ -661,7 +661,7 @@ every input position by 1e-9 A and compare the host with itself.
 
 | case | device needs | 1e-9 A shift needs | tolerance set |
 |---|---|---|---|
-| `relax_gd` | 1e-5 | 5e-5 | 2e-5 |
+| `relax_gd` | 3e-5 (1e-5 before issue 22) | 5e-5 | 5e-5 |
 | `relax_gd_box` | 1e-5 | 2e-5 | 2e-5 |
 | `relax_gd_box_ortho` | 5e-5 | 1e-4 | 1e-4 |
 | `relax_gd_box_sheared` | 5e-5 | 5e-5 | 1e-4 |
@@ -961,6 +961,11 @@ and `xps_mad_diamond` 1.1e-4 (both the pressure), `relax_gd` 5.9e-2 (pressure,
 pressure 6e-12 relative, `relax_gd` 5e-11). `relax_gd`'s 1.6e-5 stays inside
 the 5e-5 its `case.conf` records for a 1e-9 A shift of the input positions on
 the host alone.
+
+On the device, `relax_gd` needs 3e-5 against the host in each of three runs,
+where master's device build needs 1e-5; the 1e-9 A control needs 5e-5 on both
+host builds. Its `GPU_RTOL` and `GPU_ATOL` go from 2e-5 to 5e-5, one step above
+the device's worst as 13d sets them.
 
 **Resolved 2026-12-23 by re-baselining** at the branch tip `dad5f1a`, soap_turbo
 `e0b8072`. It retires a format change, an energy fix that `tests/xps_fd` checks
