@@ -41,6 +41,10 @@ them deliberately with `TURBOGAP_BLESS=1`, never to make a red suite go green.
 Expected outputs are stored per rank count, because MPI reductions are not
 associative and rank counts legitimately differ in the last digit or two.
 
+A case the device build refuses by design sets `HOST_ONLY=1`; `run.sh --gpu`
+skips it. The `tensor_*` cases are the ones that do: dipole and polarisability
+models run on the host build only.
+
 ## The baseline
 
 `baseline/COMMIT` names the reference, and `make_baseline.sh` builds it. It was
@@ -118,6 +122,8 @@ Two ways it fails, both with the fix in the message:
 | `mc_molecule`            | 1     | grand-canonical exchange of a whole rigid molecule, and `mc_mu_reference` |
 | `nested_sampling`        | 1     | nested sampling: the highest-enthalpy walker replaced by an MD clone     |
 | `vdw_mbd_split`          | 1     | MBD split into a long two-body call and a short many-body call           |
+| `tensor_dipole`          | 1     | dipole model: tensor_readout, soap_turbo and site_bond blocks (golden)  |
+| `tensor_pol_mpi3`        | 3     | polarisability model, cross group, and the cross-rank sums (golden)     |
 
 Every case fixes `random_seed`, and `co_md` starts from explicit velocities,
 so all of them are reproducible run to run. This was verified before the suite

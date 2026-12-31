@@ -1,0 +1,5 @@
+atoms_file = 'atoms.xyz'
+pot_file = 'dip.gap'
+n_species = 2
+species = C O
+masses = 12.01 15.99

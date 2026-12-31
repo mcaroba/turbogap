@@ -54,6 +54,8 @@
 #       A case may set GPU_RTOL and GPU_ATOL in its case.conf; the defaults are
 #       below. Build the device binary into its own tree so the two coexist:
 #           make TURBOGAP_ARCH=<device arch> DEBUG=0 BUILD_TAG_EXTRA=-gpu
+#       A case the device build refuses by design sets HOST_ONLY=1 and is
+#       skipped here.
 # --both runs the CPU pass and then the GPU pass, and fails if either does.
 #
 #   TURBOGAP_GPU_BIN    device binary (default: <repo>/bin-gpu/turbogap)
@@ -252,6 +254,7 @@ for name in "${cases[@]}"; do
   OUTPUTS=
   NEEDS=
   REFERENCE=baseline
+  HOST_ONLY=
   GPU_RTOL=$DEFAULT_GPU_RTOL
   GPU_ATOL=$DEFAULT_GPU_ATOL
   # shellcheck source=/dev/null
@@ -261,6 +264,14 @@ for name in "${cases[@]}"; do
   fi
 
   printf '== %s ==\n' "$name"
+
+  # A path the device build refuses by design (HOST_ONLY=1 in case.conf) has
+  # no device result to compare
+  if [ "$ARCH" = gpu ] && [ -n "$HOST_ONLY" ]; then
+    printf '    SKIP: host only (HOST_ONLY in case.conf)\n'
+    skip=$((skip + 1))
+    continue
+  fi
 
   missing=
   for n in $NEEDS; do
