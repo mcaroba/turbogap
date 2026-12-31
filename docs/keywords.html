@@ -240,7 +240,7 @@ footer {
 <header class="masthead">
 <p class="eyebrow">TurboGAP &middot; keyword reference</p>
 <h1>Keywords</h1>
-<p class="lede">375 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
+<p class="lede">399 keywords across the input file and the potential (.gap) file. Types and defaults are read out of <code>src/types.f90</code>, and the rest out of the branch in <code>src/read_files.f90</code> that parses the keyword, so nothing here is transcribed by hand.</p>
 </header>
 <nav class="rail" aria-label="Groups">
 <p class="railhead">the input file</p>
@@ -257,10 +257,12 @@ footer {
 <a href="#output"><span>Output</span><span class="n">20</span></a>
 <a href="#gpu"><span>GPU</span><span class="n">6</span></a>
 <p class="railhead">the potential (.gap) file</p>
-<a href="#soap-turbo"><span>soap_turbo</span><span class="n">40</span></a>
+<a href="#soap-turbo"><span>soap_turbo</span><span class="n">41</span></a>
 <a href="#distance-2b"><span>distance_2b</span><span class="n">7</span></a>
 <a href="#angle-3b"><span>angle_3b</span><span class="n">9</span></a>
 <a href="#core-pot"><span>core_pot</span><span class="n">3</span></a>
+<a href="#tensor-readout"><span>tensor_readout</span><span class="n">15</span></a>
+<a href="#site-bond"><span>site_bond</span><span class="n">8</span></a>
 </nav>
 <main>
 <div class="filters">
@@ -3397,6 +3399,14 @@ footer {
 <td class="de">Kernel exponent for each local property, one per property. The local properties are fitted with their own kernels and need not share the energy&#x27;s zeta.</td>
 <td class="dp"><span class="dep">needs <code>n_local_properties</code></span><span class="dep">see <code>zeta</code></span></td>
 </tr>
+<tr data-h="n_columns number of weight columns k of a tensor model&#x27;s soap_turbo block: alphas_sparse then holds k numbers per sparse point. it must equal the k that the tensor_readout block implies. leave it out of an ordinary energy model." data-m="">
+<td class="kw"><code>n_columns</code></td>
+<td class="ty">integer</td>
+<td class="df"><code>0</code></td>
+<td class="un"></td>
+<td class="de">Number of weight columns K of a tensor model&#x27;s soap_turbo block: alphas_sparse then holds K numbers per sparse point. It must equal the K that the tensor_readout block implies. Leave it out of an ordinary energy model.</td>
+<td class="dp"><span class="dep">see <code>alphas_sparse</code></span></td>
+</tr>
 <tr data-h="n_local_properties how many local properties this descriptor carries. give it before the local_property_* lists, which it allocates and which are all read this many values wide." data-m="">
 <td class="kw"><code>n_local_properties</code></td>
 <td class="ty">integer</td>
@@ -3675,6 +3685,200 @@ footer {
 <td class="un"></td>
 <td class="de">File holding the tabulated potential, as distance and energy columns. It is splined on read, and truncated at core_pot_cutoff with a taper of width core_pot_buffer, both set in the input file rather than here. This is the short-range repulsion the GAP is not fitted to describe, so the table usually only covers distances the training data never visited.</td>
 <td class="dp"><span class="dep">see <code>core_pot_cutoff</code></span><span class="dep">see <code>core_pot_buffer</code></span></td>
+</tr>
+</tbody></table></div></section>
+<section id="tensor-readout">
+<h2>tensor_readout</h2>
+<p class="blurb">Makes the file a dipole or polarisability model: what is predicted and the geometry it is read out with. One block, before the soap_turbo blocks, each of which then carries n_columns.</p>
+<div class="scroll"><table><thead><tr><th>Keyword</th><th>Type</th><th>Default</th><th>Units</th><th>Description</th><th>Depends on</th></tr></thead><tbody>
+<tr data-h="bond_channels number of radial channels of the bond descriptor. only needed when the file has site_bond blocks." data-m="">
+<td class="kw"><code>bond_channels</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Number of radial channels of the bond descriptor. Only needed when the file has site_bond blocks.</td>
+<td class="dp"><span class="dep">see <code>n_bond</code></span></td>
+</tr>
+<tr data-h="bond_l_max legendre order of the bond descriptor, a whole number &gt;= 0. only needed when the file has site_bond blocks." data-m="">
+<td class="kw"><code>bond_l_max</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Legendre order of the bond descriptor, a whole number &gt;= 0. Only needed when the file has site_bond blocks.</td>
+<td class="dp"><span class="dep">see <code>bond_channels</code></span><span class="dep">see <code>n_bond</code></span></td>
+</tr>
+<tr data-h="cross_channels number of radial channels of the cross group of a polarisability model; it cannot exceed n_channels. must be 0 for a dipole model." data-m="">
+<td class="kw"><code>cross_channels</code></td>
+<td class="ty">integer</td>
+<td class="df"><code>0</code></td>
+<td class="un"></td>
+<td class="de">Number of radial channels of the cross group of a polarisability model; it cannot exceed n_channels. Must be 0 for a dipole model.</td>
+<td class="dp"><span class="dep">see <code>n_channels</code></span></td>
+</tr>
+<tr data-h="cutoff_function cutoff function the model was fitted with. only cosine2 (the squared cosine) is implemented; the keyword is read so that a model fitted with anything else is refused." data-m="">
+<td class="kw"><code>cutoff_function</code></td>
+<td class="ty">string</td>
+<td class="df"><code>cosine2</code></td>
+<td class="un"></td>
+<td class="de">Cutoff function the model was fitted with. Only cosine2 (the squared cosine) is implemented; the keyword is read so that a model fitted with anything else is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="n_channels number of radial channels c of the readout geometry (warped chebyshev polynomials times the cutoff function)." data-m="">
+<td class="kw"><code>n_channels</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Number of radial channels C of the readout geometry (warped Chebyshev polynomials times the cutoff function).</td>
+<td class="dp"><span class="dep">see <code>cross_channels</code></span></td>
+</tr>
+<tr data-h="radial radial basis the model was fitted with. only chebyshev_warped is implemented; the keyword is read so that a model fitted with anything else is refused." data-m="">
+<td class="kw"><code>radial</code></td>
+<td class="ty">string</td>
+<td class="df"><code>chebyshev_warped</code></td>
+<td class="un"></td>
+<td class="de">Radial basis the model was fitted with. Only chebyshev_warped is implemented; the keyword is read so that a model fitted with anything else is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="rcut cutoff radius of the readout geometry: neighbours closer than this contribute to an atom&#x27;s readout. it can differ from the soap cutoff." data-m="">
+<td class="kw"><code>rcut</code></td>
+<td class="ty">real</td>
+<td class="df"></td>
+<td class="un">A</td>
+<td class="de">Cutoff radius of the readout geometry: neighbours closer than this contribute to an atom&#x27;s readout. It can differ from the SOAP cutoff.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="species the species the model was fitted with, in the fit&#x27;s order. they must match the species of the input file, in the same order; a model with a different list is refused." data-m="">
+<td class="kw"><code>species</code></td>
+<td class="ty">string list</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">The species the model was fitted with, in the fit&#x27;s order. They must match the species of the input file, in the same order; a model with a different list is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="species_pairs whether the readout channels are split by neighbour species. only true is implemented; false is refused." data-m="">
+<td class="kw"><code>species_pairs</code></td>
+<td class="ty">logical</td>
+<td class="df"><code>true</code></td>
+<td class="un"></td>
+<td class="de">Whether the readout channels are split by neighbour species. Only true is implemented; false is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="target what the model predicts: dipole (3 numbers per frame) or polarisability (6 numbers, in the order xx yy zz xy yz zx). the tensor_readout block must come before the soap_turbo blocks of the file." data-m="">
+<td class="kw"><code>target</code></td>
+<td class="ty">string</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">What the model predicts: dipole (3 numbers per frame) or polarisability (6 numbers, in the order xx yy zz xy yz zx). The tensor_readout block must come before the soap_turbo blocks of the file.</td>
+<td class="dp"><span class="dep">see <code>n_channels</code></span></td>
+</tr>
+<tr data-h="unit_vector whether the readout uses unit bond vectors. only true is implemented; false is refused." data-m="">
+<td class="kw"><code>unit_vector</code></td>
+<td class="ty">logical</td>
+<td class="df"><code>true</code></td>
+<td class="un"></td>
+<td class="de">Whether the readout uses unit bond vectors. Only true is implemented; false is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="use_2b whether the model has a two-body (radial distribution) site model. not implemented: a model with use_2b = .true. is refused." data-m="">
+<td class="kw"><code>use_2b</code></td>
+<td class="ty">logical</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Whether the model has a two-body (radial distribution) site model. Not implemented: a model with use_2b = .true. is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="use_3b whether the model has a three-body (angular power spectrum) site model. not implemented: a model with use_3b = .true. is refused." data-m="">
+<td class="kw"><code>use_3b</code></td>
+<td class="ty">logical</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Whether the model has a three-body (angular power spectrum) site model. Not implemented: a model with use_3b = .true. is refused.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="use_bond whether the model has the two-ended bond site model: one site_bond block per bond type, in bond_type order, after the soap_turbo blocks. needs bond_channels and bond_l_max." data-m="">
+<td class="kw"><code>use_bond</code></td>
+<td class="ty">logical</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Whether the model has the two-ended bond site model: one site_bond block per bond type, in bond_type order, after the soap_turbo blocks. Needs bond_channels and bond_l_max.</td>
+<td class="dp"><span class="dep">see <code>bond_channels</code></span><span class="dep">see <code>bond_l_max</code></span></td>
+</tr>
+<tr data-h="use_soap whether the model has a soap site model: one soap_turbo block per species, after the tensor_readout block. must be true. required, as are use_2b, use_3b and use_bond." data-m="">
+<td class="kw"><code>use_soap</code></td>
+<td class="ty">logical</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Whether the model has a SOAP site model: one soap_turbo block per species, after the tensor_readout block. Must be true. Required, as are use_2b, use_3b and use_bond.</td>
+<td class="dp"><span class="dep">see <code>use_bond</code></span></td>
+</tr>
+</tbody></table></div></section>
+<section id="site-bond">
+<h2>site_bond</h2>
+<p class="blurb">The two-ended bond term of a dipole or polarisability model, one block per ordered species pair, after the tensor_readout block.</p>
+<div class="scroll"><table><thead><tr><th>Keyword</th><th>Type</th><th>Default</th><th>Units</th><th>Description</th><th>Depends on</th></tr></thead><tbody>
+<tr data-h="alphas_sparse file holding the weights, one line of n_columns values per sparse bond. its line count sets the number of sparse bonds." data-m="">
+<td class="kw"><code>alphas_sparse</code></td>
+<td class="ty">string</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">File holding the weights, one line of n_columns values per sparse bond. Its line count sets the number of sparse bonds.</td>
+<td class="dp"><span class="dep">see <code>n_columns</code></span></td>
+</tr>
+<tr data-h="bond_type which pair of species this block&#x27;s bonds join, as (t_i - 1)*n_species + t_j with t_i the species index of the centre atom and t_j that of its neighbour." data-m="">
+<td class="kw"><code>bond_type</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Which pair of species this block&#x27;s bonds join, as (t_i - 1)*n_species + t_j with t_i the species index of the centre atom and t_j that of its neighbour.</td>
+<td class="dp"><span class="dep">see <code>n_bond</code></span></td>
+</tr>
+<tr data-h="delta scale of this block&#x27;s kernel; the bond scalars are multiplied by its square." data-m="">
+<td class="kw"><code>delta</code></td>
+<td class="ty">real</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Scale of this block&#x27;s kernel; the bond scalars are multiplied by its square.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="desc_sparse file holding the sparse bonds, one value per line and one sparse bond after another: the bond descriptor (n_bond values), then the soap vector of the centre atom, then that of the neighbour." data-m="">
+<td class="kw"><code>desc_sparse</code></td>
+<td class="ty">string</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">File holding the sparse bonds, one value per line and one sparse bond after another: the bond descriptor (n_bond values), then the SOAP vector of the centre atom, then that of the neighbour.</td>
+<td class="dp"><span class="dep">see <code>n_bond</code></span></td>
+</tr>
+<tr data-h="n_bond length of the bond descriptor, bond_channels**2 * n_species * (bond_l_max + 1). it is checked against bond_channels and bond_l_max, and tells the reader where each column of desc_sparse splits into the bond descriptor and the two soap vectors." data-m="">
+<td class="kw"><code>n_bond</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Length of the bond descriptor, bond_channels**2 * n_species * (bond_l_max + 1). It is checked against bond_channels and bond_l_max, and tells the reader where each column of desc_sparse splits into the bond descriptor and the two SOAP vectors.</td>
+<td class="dp"><span class="dep">see <code>bond_channels</code></span></td>
+</tr>
+<tr data-h="n_columns number of weight columns of this block: 1 for a dipole model, 2 for a polarisability model." data-m="">
+<td class="kw"><code>n_columns</code></td>
+<td class="ty">integer</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Number of weight columns of this block: 1 for a dipole model, 2 for a polarisability model.</td>
+<td class="dp"><span class="dep">see <code>alphas_sparse</code></span></td>
+</tr>
+<tr data-h="rcut bond cutoff radius: every neighbour closer than this is a bond. all site_bond blocks of a file must use the same value." data-m="">
+<td class="kw"><code>rcut</code></td>
+<td class="ty">real</td>
+<td class="df"></td>
+<td class="un">A</td>
+<td class="de">Bond cutoff radius: every neighbour closer than this is a bond. All site_bond blocks of a file must use the same value.</td>
+<td class="dp"></td>
+</tr>
+<tr data-h="zeta exponent the product of the three kernels (bond descriptor and the soap vectors of both end atoms) is raised to. a whole number &gt;= 1; non-integer powers are refused." data-m="">
+<td class="kw"><code>zeta</code></td>
+<td class="ty">real</td>
+<td class="df"></td>
+<td class="un"></td>
+<td class="de">Exponent the product of the three kernels (bond descriptor and the SOAP vectors of both end atoms) is raised to. A whole number &gt;= 1; non-integer powers are refused.</td>
+<td class="dp"></td>
 </tr>
 </tbody></table></div></section>
 </div>

@@ -107,7 +107,7 @@ program turbogap
                                  model%local_property_labels, model%local_property_indexes, model%n_local_properties_mpi, &
                                  model%has_local_properties_mpi, model%local_properties_n_sparse_mpi_soap_turbo, &
                                  model%local_properties_dim_mpi_soap_turbo, dyn%nrows, dyn%allelstopdata, &
-                                 dyn%ephbeta, dyn%ephfdm, dyn%ephlsc, time)
+                                 dyn%ephbeta, dyn%ephfdm, dyn%ephlsc, time, model%readout)
 
    model%rcut_list = list_cutoff(params, model%rcut_max)
 

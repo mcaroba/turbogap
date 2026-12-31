@@ -21,12 +21,14 @@ keyword in `src/read_files.f90` and regenerate with `make docs`.
 - [Output](#output) (20)
 - [GPU](#gpu) (6)
 
-**The potential (.gap) file** &mdash; 59 keywords
+**The potential (.gap) file** &mdash; 83 keywords
 
-- [soap_turbo](#soap-turbo) (40)
+- [soap_turbo](#soap-turbo) (41)
 - [distance_2b](#distance-2b) (7)
 - [angle_3b](#angle-3b) (9)
 - [core_pot](#core-pot) (3)
+- [tensor_readout](#tensor-readout) (15)
+- [site_bond](#site-bond) (8)
 
 # Keywords for the input file
 
@@ -475,6 +477,7 @@ The SOAP descriptor and the GAP fitted on it, one block per central species. Als
 | `local_property_qs` | type(local_property_soap_turbo) list |  |  | Sparse-set descriptor file for each local property, one per property. | needs `n_local_properties`; sets `n_local_properties`; see `local_property_alphas` |
 | `local_property_v0s` | type(local_property_soap_turbo) list |  |  | Baseline added to each local property's prediction, one per property. For Hirshfeld volumes this is the free-atom volume the fit is a correction to. | needs `n_local_properties` |
 | `local_property_zetas` | integer | `0` |  | Kernel exponent for each local property, one per property. The local properties are fitted with their own kernels and need not share the energy's zeta. | needs `n_local_properties`; see `zeta` |
+| `n_columns` | integer | `0` |  | Number of weight columns K of a tensor model's soap_turbo block: alphas_sparse then holds K numbers per sparse point. It must equal the K that the tensor_readout block implies. Leave it out of an ordinary energy model. | see `alphas_sparse` |
 | `n_local_properties` | integer | `0` |  | How many local properties this descriptor carries. Give it before the local_property_* lists, which it allocates and which are all read this many values wide. | see `local_property_labels` |
 | `n_max` | integer |  |  | Number of radial basis functions per species. The descriptor's radial resolution: it has to be large enough to represent features of width atom_sigma_r out to the cutoff. The block's total radial basis size is the sum over species. | sets `alpha_max`; see `l_max`; see `atom_sigma_r` |
 | `n_species` | integer |  |  | Number of species appearing in the neighbour environments this descriptor sees. It must come first in the block: every per-species list below is read n_species values wide, and the block is pre-scanned for this keyword alone before anything else is parsed so that those arrays can be allocated. | sets `nf`; sets `rcut`; sets `buffer`; sets `atom_sigma_r`; sets `atom_sigma_t`; sets `atom_sigma_r_scaling`; sets `atom_sigma_t_scaling`; sets `amplitude_scaling`; sets `central_weight`; sets `global_scaling`; sets `n_max`; sets `species`; see `species` |
@@ -529,3 +532,40 @@ A tabulated pair potential added on top of the GAPs, one block per species pair.
 | `Z1`<br>`z1`, `species1` | string |  |  | First species of the pair this core potential acts on, as a chemical symbol. | see `Z2` |
 | `Z2`<br>`z2`, `species2` | string |  |  | Second species of the pair. | see `Z1` |
 | `core_pot_file` | string |  |  | File holding the tabulated potential, as distance and energy columns. It is splined on read, and truncated at core_pot_cutoff with a taper of width core_pot_buffer, both set in the input file rather than here. This is the short-range repulsion the GAP is not fitted to describe, so the table usually only covers distances the training data never visited. | see `core_pot_cutoff`; see `core_pot_buffer` |
+
+## tensor_readout
+
+Makes the file a dipole or polarisability model: what is predicted and the geometry it is read out with. One block, before the soap_turbo blocks, each of which then carries n_columns.
+
+| Keyword | Type | Default | Units | Description | Depends on |
+| --- | --- | --- | --- | --- | --- |
+| `bond_channels` | integer |  |  | Number of radial channels of the bond descriptor. Only needed when the file has site_bond blocks. | see `n_bond` |
+| `bond_l_max` | integer |  |  | Legendre order of the bond descriptor, a whole number >= 0. Only needed when the file has site_bond blocks. | see `bond_channels`; see `n_bond` |
+| `cross_channels` | integer | `0` |  | Number of radial channels of the cross group of a polarisability model; it cannot exceed n_channels. Must be 0 for a dipole model. | see `n_channels` |
+| `cutoff_function` | string | `cosine2` |  | Cutoff function the model was fitted with. Only cosine2 (the squared cosine) is implemented; the keyword is read so that a model fitted with anything else is refused. |  |
+| `n_channels` | integer |  |  | Number of radial channels C of the readout geometry (warped Chebyshev polynomials times the cutoff function). | see `cross_channels` |
+| `radial` | string | `chebyshev_warped` |  | Radial basis the model was fitted with. Only chebyshev_warped is implemented; the keyword is read so that a model fitted with anything else is refused. |  |
+| `rcut` | real |  | A | Cutoff radius of the readout geometry: neighbours closer than this contribute to an atom's readout. It can differ from the SOAP cutoff. |  |
+| `species` | string list |  |  | The species the model was fitted with, in the fit's order. They must match the species of the input file, in the same order; a model with a different list is refused. |  |
+| `species_pairs` | logical | `true` |  | Whether the readout channels are split by neighbour species. Only true is implemented; false is refused. |  |
+| `target` | string |  |  | What the model predicts: dipole (3 numbers per frame) or polarisability (6 numbers, in the order xx yy zz xy yz zx). The tensor_readout block must come before the soap_turbo blocks of the file. | see `n_channels` |
+| `unit_vector` | logical | `true` |  | Whether the readout uses unit bond vectors. Only true is implemented; false is refused. |  |
+| `use_2b` | logical |  |  | Whether the model has a two-body (radial distribution) site model. Not implemented: a model with use_2b = .true. is refused. |  |
+| `use_3b` | logical |  |  | Whether the model has a three-body (angular power spectrum) site model. Not implemented: a model with use_3b = .true. is refused. |  |
+| `use_bond` | logical |  |  | Whether the model has the two-ended bond site model: one site_bond block per bond type, in bond_type order, after the soap_turbo blocks. Needs bond_channels and bond_l_max. | see `bond_channels`; see `bond_l_max` |
+| `use_soap` | logical |  |  | Whether the model has a SOAP site model: one soap_turbo block per species, after the tensor_readout block. Must be true. Required, as are use_2b, use_3b and use_bond. | see `use_bond` |
+
+## site_bond
+
+The two-ended bond term of a dipole or polarisability model, one block per ordered species pair, after the tensor_readout block.
+
+| Keyword | Type | Default | Units | Description | Depends on |
+| --- | --- | --- | --- | --- | --- |
+| `alphas_sparse` | string |  |  | File holding the weights, one line of n_columns values per sparse bond. Its line count sets the number of sparse bonds. | see `n_columns` |
+| `bond_type` | integer |  |  | Which pair of species this block's bonds join, as (t_i - 1)*n_species + t_j with t_i the species index of the centre atom and t_j that of its neighbour. | see `n_bond` |
+| `delta` | real |  |  | Scale of this block's kernel; the bond scalars are multiplied by its square. |  |
+| `desc_sparse` | string |  |  | File holding the sparse bonds, one value per line and one sparse bond after another: the bond descriptor (n_bond values), then the SOAP vector of the centre atom, then that of the neighbour. | see `n_bond` |
+| `n_bond` | integer |  |  | Length of the bond descriptor, bond_channels**2 * n_species * (bond_l_max + 1). It is checked against bond_channels and bond_l_max, and tells the reader where each column of desc_sparse splits into the bond descriptor and the two SOAP vectors. | see `bond_channels` |
+| `n_columns` | integer |  |  | Number of weight columns of this block: 1 for a dipole model, 2 for a polarisability model. | see `alphas_sparse` |
+| `rcut` | real |  | A | Bond cutoff radius: every neighbour closer than this is a bond. All site_bond blocks of a file must use the same value. |  |
+| `zeta` | real |  |  | Exponent the product of the three kernels (bond descriptor and the SOAP vectors of both end atoms) is raised to. A whole number >= 1; non-integer powers are refused. |  |

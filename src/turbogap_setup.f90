@@ -90,6 +90,9 @@ module turbogap_setup
       logical, allocatable :: has_local_properties_mpi(:)
       integer, allocatable :: local_properties_n_sparse_mpi_soap_turbo(:)
       integer, allocatable :: local_properties_dim_mpi_soap_turbo(:)
+!     The tensor_readout and site_bond blocks of the
+!     .gap file. For an ordinary energy model it stays at its defaults.
+      type(tensor_readout) :: readout
    end type model_t
 
 contains
@@ -165,9 +168,13 @@ contains
                                        local_property_labels, local_property_indexes, n_local_properties_mpi, &
                                        has_local_properties_mpi, local_properties_n_sparse_mpi_soap_turbo, &
                                        local_properties_dim_mpi_soap_turbo, nrows, allelstopdata, &
-                                       ephbeta, ephfdm, ephlsc, time)
+                                       ephbeta, ephfdm, ephlsc, time, readout)
 
       implicit none
+
+!   Filled by read_gap_hypers on rank 0 only; the
+!   other ranks get it in tensor_setup (turbogap_tensor.f90)
+      type(tensor_readout), intent(inout) :: readout
 
 !   Input
       character*16, intent(in) :: mode
@@ -370,7 +377,7 @@ contains
                                  n_angle_3b, angle_3b_hypers, &
                                  n_core_pot, core_pot_hypers, &
                                  rcut_max, params%do_prediction, &
-                                 params)
+                                 params, readout)
 
             !   A dipole model is evaluated from d(soap_i)/d(r_i), so it needs the
             !   SOAP Cartesian derivatives whether or not forces were asked for.
