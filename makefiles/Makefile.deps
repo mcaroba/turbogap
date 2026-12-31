@@ -33,6 +33,7 @@ $(BUILD_DIR)/splines.o: $(BUILD_DIR)/kinds.o
 $(BUILD_DIR)/elements.o: $(BUILD_DIR)/kinds.o
 $(BUILD_DIR)/topology.o: $(BUILD_DIR)/elements.o $(BUILD_DIR)/kinds.o
 $(BUILD_DIR)/types.o: $(BUILD_DIR)/kinds.o $(BUILD_DIR)/topology.o
+$(BUILD_DIR)/tensor_methods.o: $(BUILD_DIR)/kinds.o $(BUILD_DIR)/soap_turbo_angular.o $(BUILD_DIR)/soap_turbo_functions.o $(BUILD_DIR)/types.o
 $(BUILD_DIR)/tensor_io.o: $(BUILD_DIR)/error.o $(BUILD_DIR)/kinds.o $(BUILD_DIR)/types.o
 $(BUILD_DIR)/gpu_context_cpu.o: $(BUILD_DIR)/kinds.o $(BUILD_DIR)/types.o
 $(BUILD_DIR)/neighbors.o: $(BUILD_DIR)/kinds.o $(BUILD_DIR)/soap_turbo_functions.o $(BUILD_DIR)/timing.o
