@@ -1,10 +1,5 @@
-! Readers for the .gap file blocks of a dipole/polarisability model:
-! tensor_readout, site_bond, and the K-column sparse files of their blocks.
-! read_gap_hypers (read_files.f90) calls these; the keywords and their
-! documentation live here so that the shared reader carries one call per block.
-!
-! Each block reader is entered just after the "gap_beg <block>" line and reads
-! up to its "gap_end", on the unit read_gap_hypers has open.
+! Readers for the tensor_readout and site_bond blocks of a .gap file,
+! and for the sparse descriptor/alphas files of a tensor model.
 module tensor_io
 
    use kinds, only: dp
@@ -22,8 +17,8 @@ module tensor_io
 contains
 
 !**************************************************************************
-! The tensor_readout block: what the model predicts and its readout geometry.
-! It must come before the soap_turbo blocks, which need K when they load.
+! Reads the tensor_readout block: model target and readout geometry.
+! rcut_max: raised to the readout cutoff if larger.
    subroutine read_tensor_readout_block(unit, species_types, readout, rcut_max, iostatus)
 
       implicit none
@@ -42,8 +37,6 @@ contains
       logical :: use_soap, use_2b, use_3b
       integer :: n_flags
 
-!     A second block would replace settings the soap_turbo blocks already
-!     loaded against
       if (readout%is_tensor) then
          write (*, *) "ERROR: a model file can hold only one tensor_readout block"
          call turbogap_abort()
@@ -57,7 +50,6 @@ contains
       iostatus = 0
       do while (keyword /= "gap_end" .and. iostatus == 0)
          read (unit, *, iostat=iostatus) keyword
-!        End of file: keyword still holds the previous line's, so leave now
          if (iostatus /= 0) exit
          !> @kw target
          !> What the model predicts: dipole (3 numbers per frame) or polarisability (6 numbers, in
@@ -105,7 +97,6 @@ contains
             backspace (unit)
             read (unit, *, iostat=iostatus) cjunk, cjunk, readout%cross_channels
             call check_value(iostatus, "tensor_readout", keyword)
-!   Radial channels of the bond descriptor; only needed with site_bond blocks
             !> @kw bond_channels
             !> Number of radial channels of the bond descriptor. Only needed when the file has
             !> site_bond blocks.
@@ -124,9 +115,6 @@ contains
             backspace (unit)
             read (unit, *, iostat=iostatus) cjunk, cjunk, readout%bond_l_max
             call check_value(iostatus, "tensor_readout", keyword)
-!   Which site models the file holds. All four flags are required; only the
-!   SOAP model (one soap_turbo block per species) and the bond model (one
-!   site_bond block per bond type) are implemented.
             !> @kw use_soap
             !> Whether the model has a SOAP site model: one soap_turbo block per species, after the
             !> tensor_readout block. Must be true. Required, as are use_2b, use_3b and use_bond.
@@ -165,8 +153,6 @@ contains
             read (unit, *, iostat=iostatus) cjunk, cjunk, readout%use_bond
             call check_value(iostatus, "tensor_readout", keyword)
             n_flags = n_flags + 1
-!   The remaining keywords are hard-coded choices: parsed only to refuse
-!   a model that was fitted with something else.
             !> @kw species
             !> The species the model was fitted with, in the fit's order. They must match the species of
             !> the input file, in the same order; a model with a different list is refused.
@@ -265,13 +251,11 @@ contains
          write (*, *) "ERROR: the dipole cross group is not implemented; cross_channels must be 0"
          call turbogap_abort()
       end if
-!   The cross group reads the first C_x of the C radial channels
       if (readout%cross_channels > readout%n_channels) then
          write (*, *) "ERROR: tensor_readout cross_channels =", readout%cross_channels, &
             "exceeds n_channels =", readout%n_channels, "; the cross group uses the first cross_channels channels"
          call turbogap_abort()
       end if
-!   D, K1 and K follow from the numbers just read
       call get_readout_sizes(readout, size(species_types))
       if (readout%rcut > rcut_max) then
          rcut_max = readout%rcut
@@ -280,10 +264,8 @@ contains
 !**************************************************************************
 
 !**************************************************************************
-! One site_bond block: the sparse bonds of one bond type (centre species,
-! neighbour species). It must come after the tensor_readout block. The sparse
-! file has one sparse bond per column: [ bond descriptor | SOAP_i | SOAP_j ].
-! readout%bond was allocated by read_gap_hypers when it counted the blocks.
+! Reads one site_bond block: the sparse bonds of one bond type.
+! rcut_max: raised to the bond cutoff if larger.
    subroutine read_site_bond_block(unit, n_species, readout, rcut_max, iostatus)
 
       implicit none
@@ -318,7 +300,6 @@ contains
       iostatus = 0
       do while (keyword /= "gap_end" .and. iostatus == 0)
          read (unit, *, iostat=iostatus) keyword
-!        End of file: keyword still holds the previous line's, so leave now
          if (iostatus /= 0) exit
          !> @kw bond_type
          !> Which pair of species this block's bonds join, as (t_i - 1)*n_species + t_j with t_i the
@@ -394,7 +375,7 @@ contains
          end if
       end do
       call check_block_end(iostatus, "site_bond")
-!   bond_type = (t_i - 1)*n_species + t_j, the order the Python fit uses
+!   bond_type = (t_i - 1)*n_species + t_j
       if (bond_type < 1 .or. bond_type > n_species**2) then
          write (*, *) "ERROR: site_bond bond_type must be between 1 and n_species**2, got ", bond_type
          call turbogap_abort()
@@ -405,7 +386,6 @@ contains
       end if
       readout%bond(n)%central_species = (bond_type - 1)/n_species + 1
       readout%bond(n)%neighbor_species = mod(bond_type - 1, n_species) + 1
-!   Both default to 0, which would drop the bond term without a word
       if (readout%bond(n)%rcut <= 0.d0 .or. readout%bond(n)%delta <= 0.d0) then
          write (*, *) "ERROR: site_bond needs rcut > 0 and delta > 0; block", n, "has rcut =", readout%bond(n)%rcut, &
             " and delta =", readout%bond(n)%delta
@@ -425,7 +405,6 @@ contains
          write (*, *) "ERROR: a site_bond block needs desc_sparse and alphas_sparse"
          call turbogap_abort()
       end if
-!   get_bond_scalars raises the kernel to nint(zeta)
       if (readout%bond(n)%zeta < 1.d0 .or. readout%bond(n)%zeta /= dble(nint(readout%bond(n)%zeta))) then
          write (*, *) "ERROR: site_bond zeta must be a whole number >= 1 (non-integer powers are not implemented), got", &
             readout%bond(n)%zeta
@@ -433,7 +412,7 @@ contains
       end if
       call read_tensor_alphas_and_descriptors(bond_file_desc, bond_file_alphas, readout%bond(n)%n_columns, &
                                               readout%bond(n)%n_sparse, readout%bond(n)%alphas, bond_Qs)
-!   Split each column into its three parts; the two SOAP parts are equally long
+!   Split each column into [ bond descriptor | SOAP_i | SOAP_j ]
       i = (size(bond_Qs, 1) - n_bond)/2
       if (i < 1 .or. n_bond + 2*i /= size(bond_Qs, 1)) then
          write (*, *) "ERROR: site_bond sparse file does not hold [bond | SOAP_i | SOAP_j]: ", trim(bond_file_desc)
@@ -446,7 +425,6 @@ contains
       readout%bond(n)%Qi = bond_Qs(n_bond + 1:n_bond + i, :)
       readout%bond(n)%Qj = bond_Qs(n_bond + i + 1:n_bond + 2*i, :)
       deallocate (bond_Qs)
-!   The neighbour list must reach the bond cutoff
       if (readout%bond(n)%rcut > rcut_max) then
          rcut_max = readout%bond(n)%rcut
       end if
@@ -454,8 +432,8 @@ contains
 !**************************************************************************
 
 !**************************************************************************
-! Sibling of read_alphas_and_descriptors for a tensor
-! block. Same descriptor file; the alphas file has n_cols values per sparse point.
+! Reads a sparse descriptor file (one value per line) and an alphas file
+! (n_cols values per line, one line per sparse point).
    subroutine read_tensor_alphas_and_descriptors(file_desc, file_alphas, n_cols, n_sparse, alphas, Qs)
 
       implicit none
@@ -471,7 +449,6 @@ contains
 !   Internal variables
       integer :: i, j, iostatus, dim, unit_number
 
-!   One line per sparse point, so counting lines gives n_sparse
       open (newunit=unit_number, file=file_alphas, status="old")
       iostatus = 0
       n_sparse = -1
@@ -481,7 +458,6 @@ contains
       end do
       close (unit_number)
 
-!   One value per line, so the line count is dim*n_sparse
       open (newunit=unit_number, file=file_desc, status="old")
       iostatus = 0
       i = -1
@@ -496,7 +472,6 @@ contains
       end if
       dim = i/n_sparse
 
-!   alphas(1:n_cols, i): each file line is one COLUMN, so the Python [M, K] rows read straight in
       allocate (alphas(1:n_cols, 1:n_sparse))
       allocate (Qs(1:dim, 1:n_sparse))
       open (newunit=unit_number, file=file_alphas, status="old")
@@ -524,24 +499,15 @@ contains
 !**************************************************************************
 
 !**************************************************************************
-! Sizes of the readout, derived from what the .gap file said.
-!
-!    Called once when the model is loaded and once per MPI rank, so that every
-!    array extent in the code comes from this one place. Kept here, beside the
-!    reader that fills the fields it reads.
-!
-!    Set:  readout%n_dim      D   3 for a dipole, 6 for a polarisability
-!          readout%n_columns  K   dipole: C*T    polarisability: 2*C*T + K1*(K1+1)/2,
-!                                 K1 = cross_channels * n_species
-!    From: readout%model_type (compare with model_dipole / model_polarisability),
-!          readout%n_channels (C), readout%cross_channels (C_x), n_species (T)
+! Sets readout%n_dim (D) and readout%n_columns (K) from model_type,
+! n_channels, cross_channels and n_species.
    subroutine get_readout_sizes(readout, n_species)
 
       implicit none
 
 !   Input variables
       integer, intent(in) :: n_species
-!   In/out variables (inout, not out: the fields read from the file must survive)
+!   In/out variables
       type(tensor_readout), intent(inout) :: readout
 !   Internal variables
       integer :: n_cross
@@ -560,9 +526,7 @@ contains
 !**************************************************************************
 
 !**************************************************************************
-! A keyword's value that does not read as the type it needs: stop here with
-! the keyword's name. Left alone, the failed read would end the block, and so
-! the whole .gap parse, and a later check would give an unrelated message.
+! Aborts with the keyword's name if its value could not be read.
    subroutine check_value(iostatus, block, keyword)
       integer, intent(in) :: iostatus
       character(len=*), intent(in) :: block, keyword
@@ -574,7 +538,7 @@ contains
 !**************************************************************************
 
 !**************************************************************************
-! The keyword loop of a block ends at gap_end, or at the end of the file
+! Aborts if a block ended without gap_end.
    subroutine check_block_end(iostatus, block)
       integer, intent(in) :: iostatus
       character(len=*), intent(in) :: block
