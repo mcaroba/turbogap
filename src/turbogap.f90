@@ -45,6 +45,7 @@ program turbogap
                               domain_build, domain_sync_after_md, domain_sync_after_ipi, domain_end_step, domain_free
    use turbogap_results, only: results_t, results_free
    use turbogap_evaluate, only: evaluate
+   use turbogap_tensor, only: tensor_setup, evaluate_tensor
    use turbogap_md, only: dynamics_t, md_prepare_velocities, md_step
    use ipi_driver, only: ipi_driver_open, ipi_driver_exchange, ipi_driver_close
    use turbogap_sampling, only: sampling_t, sampling_init, mc_prepare_step, nested_step, mc_step
@@ -107,7 +108,11 @@ program turbogap
                                  model%local_property_labels, model%local_property_indexes, model%n_local_properties_mpi, &
                                  model%has_local_properties_mpi, model%local_properties_n_sparse_mpi_soap_turbo, &
                                  model%local_properties_dim_mpi_soap_turbo, dyn%nrows, dyn%allelstopdata, &
-                                 dyn%ephbeta, dyn%ephfdm, dyn%ephlsc, time)
+                                 dyn%ephbeta, dyn%ephfdm, dyn%ephlsc, time, model%readout)
+
+!  A dipole/polarisability model is sent to every rank
+!  and the energy code path switched off. Does nothing for an energy model.
+   call tensor_setup(model, params, comm)
 
    model%rcut_list = list_cutoff(params, model%rcut_max)
 
@@ -145,7 +150,10 @@ program turbogap
       call domain_build(dom, nl, comm, state, params, model, loop, smp%mc_file, time)
       call structure_update_volume(state)
 
-      if (params%do_prediction .or. params%write_soap .or. params%write_derivatives) then
+!     A tensor model has its own evaluation
+      if (model%readout%is_tensor) then
+         call evaluate_tensor(state, nl, dom, model, params, loop, dyn, comm)
+      else if (params%do_prediction .or. params%write_soap .or. params%write_derivatives) then
          call evaluate(res, state, nl, dom, model, params, perform, loop, dyn, ir, vdw_ws, comm, &
                        do_electrostatics, n_omp, time3, time)
       else

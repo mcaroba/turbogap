@@ -180,7 +180,7 @@ contains
                             write_array_property,&
                             & write_local_properties,&
                             & local_property_labels, local_properties, fix_atom,&
-                            & filename, string, overwrite, do_dipole, local_dipoles)
+                            & filename, string, overwrite, do_dipole, local_dipoles, extra_header)
 
       implicit none
 
@@ -213,6 +213,10 @@ contains
 !   both are passed unconditionally and the flag is what decides.
       logical, intent(in), optional :: do_dipole
       real(dp), intent(in), optional :: local_dipoles(:, :)
+!   One more key="value" entry for the header line,
+!   written as given. Unlike string it does not depend on the energy being
+!   written. Used by turbogap_tensor.f90 for dipole="..." / pol="...".
+      character(len=*), intent(in), optional :: extra_header
 !   Internal variables:
       real(dp) :: vol
       logical :: write_dipoles
@@ -424,6 +428,11 @@ contains
             write (temp_string, "(I10)") - md_istep
             write (10, "(1X,2A)", advance="no") "i_config=", trim(adjustl(temp_string))
          end if
+      end if
+
+!   Extra key="value" entries, such as the frame total of a tensor model
+      if (present(extra_header)) then
+         write (10, "(1X,A)", advance="no") trim(adjustl(extra_header))
       end if
 
 !   Advance

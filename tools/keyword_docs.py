@@ -42,6 +42,12 @@ from collections import OrderedDict
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 READ_FILES = os.path.join(ROOT, "src", "read_files.f90")
+#  The tensor-model blocks are read by their own subroutines, one per block,
+#  which read_gap_hypers calls: (file, subroutine, block).
+GAP_BLOCK_READERS = [
+    (os.path.join(ROOT, "src", "tensor_io.f90"), "read_tensor_readout_block", "tensor_readout"),
+    (os.path.join(ROOT, "src", "tensor_io.f90"), "read_site_bond_block", "site_bond"),
+]
 TYPES = os.path.join(ROOT, "src", "types.f90")
 DOC_MD = os.path.join(ROOT, "docs", "keywords.md")
 DOC_HTML = os.path.join(ROOT, "docs", "keywords.html")
@@ -82,6 +88,11 @@ GROUPS = OrderedDict([
                   "between them, one block per centre-and-pair combination.")),
     ("core_pot", ("core_pot", "A tabulated pair potential added on top of the GAPs, "
                   "one block per species pair. Splined on read.")),
+    ("tensor_readout", ("tensor_readout", "Makes the file a dipole or polarisability model: "
+                        "what is predicted and the geometry it is read out with. One block, "
+                        "before the soap_turbo blocks, each of which then carries n_columns.")),
+    ("site_bond", ("site_bond", "The two-ended bond term of a dipole or polarisability model, "
+                   "one block per ordered species pair, after the tensor_readout block.")),
 ])
 
 #  Which read_gap_hypers block writes into which derived type in types.f90.
@@ -90,11 +101,14 @@ GAP_BLOCKS = OrderedDict([
     ("distance_2b", "distance_2b"),
     ("angle_3b", "angle_3b"),
     ("core_pot", "core_pot"),
+    ("tensor_readout", "tensor_readout"),
+    ("site_bond", "bond_site_model"),
 ])
 
 
 class Keyword(object):
-    def __init__(self, names, group, line, section=INPUT_FILE, type_name=""):
+    def __init__(self, names, group, line, section=INPUT_FILE, type_name="", path=READ_FILES):
+        self.path = path            # the source file the branch is in
         self.names = names          # every spelling that reaches this branch
         self.group = group
         self.section = section      # which file the keyword belongs in
@@ -294,7 +308,7 @@ def parse_read_files(path):
 HYPERS_RE = re.compile(r"(\w+)_hypers\s*\([^)]*\)((?:\s*%\s*\w+(?:\([^)]*\))?)+)")
 
 
-def parse_gap_hypers(path):
+def parse_gap_hypers(path, sub="read_gap_hypers", only_block=None):
     """The .gap keywords, out of read_gap_hypers in the same file.
 
     The file's own structure is the grouping: `gap_beg <descriptor>` opens a
@@ -303,11 +317,14 @@ def parse_gap_hypers(path):
     a keyword of a block when it lies inside that block's loop, which also
     drops the two gap_beg dispatchers -- those are file syntax, not settings,
     and are described in the section preamble instead.
+
+    With only_block, sub is a reader of that one block (GAP_BLOCK_READERS):
+    its top-level do-while loops are the block's loops.
     """
     lines = open(path).read().split("\n")
     try:
         a = next(i for i, l in enumerate(lines)
-                 if l.strip().startswith("subroutine read_gap_hypers"))
+                 if l.strip().startswith("subroutine " + sub + "("))
     except StopIteration:
         return []
     b = next(i for i, l in enumerate(lines[a:], a) if l.strip() == "end subroutine")
@@ -320,9 +337,9 @@ def parse_gap_hypers(path):
     # Every do-while the dispatcher opens belongs to its block. soap_turbo has
     # two: a pre-scan that finds n_species, because the array-valued keywords
     # cannot be allocated without it, and then the real loop over the rest.
-    loops, block, block_indent, loop_indent = [], None, -1, -1
+    loops, block, block_indent, loop_indent = [], only_block, -1, -1
     for j, l in enumerate(body):
-        m = block_re.match(l)
+        m = None if only_block else block_re.match(l)
         if m:
             block, block_indent, loop_indent = m.group(2), len(m.group(1)), -1
             continue
@@ -358,7 +375,7 @@ def parse_gap_hypers(path):
             if not names:
                 continue
             kw = Keyword(names, block, a + j + 1,
-                         section=GAP_FILE, type_name=GAP_BLOCKS[block])
+                         section=GAP_FILE, type_name=GAP_BLOCKS[block], path=path)
             fields = []
             for m in HYPERS_RE.finditer("\n".join(body[j:end])):
                 path_ = re.sub(r"\([^)]*\)", "", m.group(2)).strip("%")
@@ -403,7 +420,7 @@ def attach_doc(kw, body, j):
             if declared != actual:
                 sys.stderr.write(
                     "%s:%d: @kw says %s but the branch tests %s\n"
-                    % (READ_FILES, kw.line, ", ".join(declared), ", ".join(actual)))
+                    % (kw.path, kw.line, ", ".join(declared), ", ".join(actual)))
                 sys.exit(2)
         elif tag == "type":
             kw.type_override = val
@@ -414,12 +431,12 @@ def attach_doc(kw, body, j):
         elif tag == "modes":
             if kw.section == GAP_FILE:
                 sys.exit("%s:%d: @modes on a .gap keyword; the potential file is "
-                         "read the same way in every mode" % (READ_FILES, kw.line))
+                         "read the same way in every mode" % (kw.path, kw.line))
             kw.modes = [x.strip() for x in re.split(r"[,\s]+", val) if x.strip()]
             for m2 in kw.modes:
                 if m2 not in MODES:
                     sys.exit("%s:%d: unknown mode %r (expected %s)"
-                             % (READ_FILES, kw.line, m2, "/".join(MODES)))
+                             % (kw.path, kw.line, m2, "/".join(MODES)))
         elif tag == "needs":
             kw.needs = [x.strip() for x in re.split(r"[,\s]+", val) if x.strip()]
         elif tag == "see":
@@ -427,10 +444,10 @@ def attach_doc(kw, body, j):
         elif tag == "status":
             if val not in ("ignored", "deprecated"):
                 sys.exit("%s:%d: @status must be ignored or deprecated"
-                         % (READ_FILES, kw.line))
+                         % (kw.path, kw.line))
             kw.status = val
         else:
-            sys.exit("%s:%d: unknown tag @%s" % (READ_FILES, kw.line, tag))
+            sys.exit("%s:%d: unknown tag @%s" % (kw.path, kw.line, tag))
     while kw.desc and not kw.desc[-1]:
         kw.desc.pop()
 
@@ -1201,13 +1218,15 @@ def main():
 
     types = parse_types(TYPES)
     keywords = parse_read_files(READ_FILES) + parse_gap_hypers(READ_FILES)
+    for path, sub, block in GAP_BLOCK_READERS:
+        keywords += parse_gap_hypers(path, sub, block)
     enrich(keywords, types)
 
     missing = [k for k in keywords if not k.documented]
     if args.list_undocumented:
         for k in missing:
             print("%s:%d: %s (%s, %s)"
-                  % (READ_FILES, k.line, k.name, k.group, k.section))
+                  % (k.path, k.line, k.name, k.group, k.section))
         print("%d of %d undocumented" % (len(missing), len(keywords)))
         return 0
 
@@ -1226,7 +1245,7 @@ def main():
         bad = 0
         for k in missing:
             sys.stderr.write("%s:%d: keyword '%s' has no !> block\n"
-                             % (READ_FILES, k.line, k.name))
+                             % (k.path, k.line, k.name))
             bad += 1
         for path, text in outputs:
             old = open(path).read() if os.path.exists(path) else None

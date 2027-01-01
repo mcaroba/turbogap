@@ -47,6 +47,7 @@ module read_files
 #endif
    use xyz_module
    use md
+   use tensor_io, only: read_tensor_readout_block, read_site_bond_block, read_tensor_alphas_and_descriptors
 
 !  Constant lists of what the code implements. Module parameters rather than
 !  locals rebuilt on every call, so the keyword-family subroutines can validate
@@ -5922,7 +5923,7 @@ contains
                               n_distance_2b, distance_2b_hypers, &
                               n_angle_3b, angle_3b_hypers, &
                               n_core_pot, core_pot_hypers, &
-                              rcut_max, do_prediction, params)
+                              rcut_max, do_prediction, params, readout)
 
       implicit none
 
@@ -5930,6 +5931,10 @@ contains
       type(input_parameters), intent(in) :: params
       logical, intent(in) :: do_prediction
       character(len=*), intent(in) :: file_gap
+!   Intent(out) resets it to the type's defaults (energy model)
+      type(tensor_readout), intent(out) :: readout
+!   Number of site_bond blocks in the file
+      integer :: n_site_bond
 
 !   Output variables
       real(dp), intent(out) :: rcut_max
@@ -5987,6 +5992,7 @@ contains
       n_distance_2b = 0
       n_angle_3b = 0
       n_core_pot = 0
+      n_site_bond = 0
       rcut_max = 0.d0
       iostatus = 0
       do while (iostatus == 0)
@@ -6009,10 +6015,17 @@ contains
                n_angle_3b = n_angle_3b + 1
             else if (keyword == "core_pot") then
                n_core_pot = n_core_pot + 1
+!         Counted like the other block types
+            else if (keyword == "site_bond") then
+               n_site_bond = n_site_bond + 1
             end if
          end if
       end do
 !   Allocate the variables
+!   The blocks live inside readout (types.f90)
+      if (n_site_bond > 0) then
+         allocate (readout%bond(1:n_site_bond))
+      end if
       if (n_soap_turbo > 0) then
          allocate (soap_turbo_hypers(1:n_soap_turbo))
       end if
@@ -6324,6 +6337,15 @@ contains
                   else if (keyword == "desc_sparse") then
                      backspace (10)
                      read (10, *, iostat=iostatus) cjunk, cjunk, soap_turbo_hypers(n_soap_turbo)%file_desc
+!             K of this block; 0 (the default) for an energy block
+                     !> @kw n_columns
+                     !> Number of weight columns K of a tensor model's soap_turbo block: alphas_sparse then holds K
+                     !> numbers per sparse point. It must equal the K that the tensor_readout block implies. Leave
+                     !> it out of an ordinary energy model.
+                     !> @see alphas_sparse
+                  else if (keyword == "n_columns") then
+                     backspace (10)
+                     read (10, *, iostat=iostatus) cjunk, cjunk, soap_turbo_hypers(n_soap_turbo)%n_columns
                      !> @kw has_vdw
                      !> Superseded by has_local_properties. A Hirshfeld-volume model is now one local
                      !> property among several rather than a special case, and this keyword still sets
@@ -6543,8 +6565,35 @@ contains
                                                                     soap_turbo_hypers(n_soap_turbo)%rcut_soft(i)
                   end if
                end do
-!         Read the sparse set information
-               if (do_prediction) then
+!         A tensor block is tested FIRST. do_prediction is
+!         still .true. here in a "turbogap predict" run, and the energy reader below
+!         would silently take column 1 of a K-column alphas file.
+               if (soap_turbo_hypers(n_soap_turbo)%n_columns > 0 .and. .not. readout%is_tensor) then
+                  write (*, *) "ERROR: a soap_turbo block has n_columns > 0 but no tensor_readout block came before it"
+                  call turbogap_abort()
+               end if
+               if (readout%is_tensor) then
+                  if (soap_turbo_hypers(n_soap_turbo)%n_columns /= readout%n_columns) then
+                     write (*, *) "ERROR: soap_turbo block n_columns =", soap_turbo_hypers(n_soap_turbo)%n_columns, &
+                        "but the tensor_readout block gives K =", readout%n_columns
+                     call turbogap_abort()
+                  end if
+!           The local-property files are not read for a tensor block, so the
+!           code that sizes and broadcasts them must not be told there are any
+                  if (soap_turbo_hypers(n_soap_turbo)%has_local_properties .or. soap_turbo_hypers(n_soap_turbo)%has_vdw) then
+                     write (*, *) "ERROR: a soap_turbo block of a dipole/polarisability model cannot have local properties"
+                     call turbogap_abort()
+                  end if
+                  call read_tensor_alphas_and_descriptors(soap_turbo_hypers(n_soap_turbo)%file_desc, &
+                                                          soap_turbo_hypers(n_soap_turbo)%file_alphas, &
+                                                          soap_turbo_hypers(n_soap_turbo)%n_columns, &
+                                                          soap_turbo_hypers(n_soap_turbo)%n_sparse, &
+                                                          soap_turbo_hypers(n_soap_turbo)%alphas_tensor, &
+                                                          soap_turbo_hypers(n_soap_turbo)%Qs)
+!           The existing MPI broadcast sends the rank-1 alphas unconditionally, so it must exist
+                  allocate (soap_turbo_hypers(n_soap_turbo)%alphas(1:soap_turbo_hypers(n_soap_turbo)%n_sparse))
+                  soap_turbo_hypers(n_soap_turbo)%alphas = 0.d0
+               else if (do_prediction) then
                   call read_alphas_and_descriptors(soap_turbo_hypers(n_soap_turbo)%file_desc, &
                                                    soap_turbo_hypers(n_soap_turbo)%file_alphas, &
                                                    soap_turbo_hypers(n_soap_turbo)%n_sparse, &
@@ -6709,6 +6758,22 @@ contains
                                                         (soap_turbo_hypers(n_soap_turbo)%n_max + 1)/2* &
                                                         (soap_turbo_hypers(n_soap_turbo)%l_max + 1)
                end if
+!         The existing broadcast sizes Qs with %dim, so the
+!         sparse file must have exactly the width this SOAP block produces.
+               if (readout%is_tensor) then
+                  if (size(soap_turbo_hypers(n_soap_turbo)%Qs, 1) /= soap_turbo_hypers(n_soap_turbo)%dim) then
+                     write (*, *) "ERROR: desc_sparse has descriptor width", size(soap_turbo_hypers(n_soap_turbo)%Qs, 1), &
+                        "but this soap_turbo block produces", soap_turbo_hypers(n_soap_turbo)%dim
+                     call turbogap_abort()
+                  end if
+               end if
+!       The block that makes this .gap a dipole/polarisability
+!       model. It must come before the soap_turbo blocks (they need K when they load).
+            else if (keyword == "tensor_readout") then
+               call read_tensor_readout_block(10, params%species_types, readout, rcut_max, iostatus)
+!       One block per bond type; read in tensor_io.f90
+            else if (keyword == "site_bond") then
+               call read_site_bond_block(10, size(params%species_types), readout, rcut_max, iostatus)
 !       distance_2b definitions here
             else if (keyword == "distance_2b") then
                n_distance_2b = n_distance_2b + 1
@@ -6986,6 +7051,31 @@ contains
          end if
       end do
       close (10)
+!   The blocks the tensor_readout flags declare must all be there
+      if (readout%is_tensor) then
+!     A soap_turbo block before the tensor_readout block was read as an energy
+!     block, so it has no tensor weights
+         counter = 0
+         do i = 1, n_soap_turbo
+            if (allocated(soap_turbo_hypers(i)%alphas_tensor)) counter = counter + 1
+         end do
+         if (counter /= n_soap_turbo .or. n_soap_turbo /= size(params%species_types)) then
+            write (*, *) "ERROR: a dipole/polarisability model needs one soap_turbo block per species, each after the ", &
+               "tensor_readout block and with n_columns; found", n_soap_turbo, "blocks,", counter, "of them after it"
+            call turbogap_abort()
+         end if
+!     The tensor path evaluates only its own blocks: anything else would be
+!     read and then left out of the answer
+         if (n_distance_2b + n_angle_3b + n_core_pot > 0) then
+            write (*, *) "ERROR: a dipole/polarisability model cannot have distance_2b, angle_3b or core_pot blocks"
+            call turbogap_abort()
+         end if
+         if (readout%use_bond .and. readout%n_bond_blocks /= size(params%species_types)**2) then
+            write (*, *) "ERROR: use_bond needs one site_bond block per bond type (", &
+               size(params%species_types)**2, "), found", readout%n_bond_blocks
+            call turbogap_abort()
+         end if
+      end if
 
    end subroutine
 !**************************************************************************

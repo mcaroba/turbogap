@@ -35,6 +35,47 @@ module types
 
    implicit none
 
+   ! What the .gap file predicts. Fortran has no enum,
+   ! so named integer constants play that role. Compare against the names.
+   integer, parameter :: model_energy = 0, model_dipole = 1, model_polarisability = 2
+
+   ! One "site_bond" block of the .gap file. A block holds
+   ! the sparse BONDS of one bond type: centre species t_i, neighbour species t_j.
+   ! A sparse bond m is three unit vectors (its bond descriptor and the SOAP
+   ! vectors of its two end atoms), one column of each array below.
+   type bond_site_model
+      integer :: central_species = 0   ! t_i, 1..n_species
+      integer :: neighbor_species = 0  ! t_j, 1..n_species
+      integer :: n_sparse = 0          ! M
+      integer :: n_columns = 0         ! K_b: 1 (dipole) or 2 (polarisability)
+      real(dp) :: rcut = 0.d0           ! bond cutoff (longer than the readout's)
+      real(dp) :: delta = 0.d0, zeta = 0.d0
+      real(dp), allocatable :: Qb(:, :)      ! (1:n_bond, 1:M) bond descriptors
+      real(dp), allocatable :: Qi(:, :)      ! (1:n_soap, 1:M) SOAP of the centre atom
+      real(dp), allocatable :: Qj(:, :)      ! (1:n_soap, 1:M) SOAP of the neighbour
+      real(dp), allocatable :: alphas(:, :)  ! (1:K_b, 1:M)
+   end type bond_site_model
+
+   ! The "tensor_readout" block of the .gap file.
+   ! Defaults describe an ordinary energy GAP, which has no such block.
+   type tensor_readout
+      integer :: model_type = model_energy
+      logical :: is_tensor = .false.   ! .true. for dipole or polarisability
+      real(dp) :: rcut = 0.d0           ! r_c of the readout
+      integer :: n_channels = 0        ! C
+      integer :: cross_channels = 0    ! C_x
+      integer :: bond_channels = 0     ! C_b: radial channels of the bond descriptor
+      integer :: bond_l_max = -1       ! L_b: Legendre order of the bond descriptor
+      ! use_bond of the tensor_readout block: whether site_bond blocks follow
+      logical :: use_bond = .false.
+      ! Derived by get_readout_sizes (tensor_io.f90), never set by hand:
+      integer :: n_dim = 0             ! D: 3 (dipole) or 6 (polarisability)
+      integer :: n_columns = 0         ! K: columns of v_i
+      ! The site_bond blocks, kept here so that they travel
+      ! with the readout. n_bond_blocks = 0 for a model without them.
+      integer :: n_bond_blocks = 0
+      type(bond_site_model), allocatable :: bond(:)
+   end type tensor_readout
 ! dp came from here before src/kinds.f90 existed. It is now use-associated from
 ! kinds and re-exported, so every module that gets dp through use types still
 ! does, and there is one definition rather than two.
@@ -235,6 +276,11 @@ module types
       integer(c_size_t) :: st_W_d
       integer(c_size_t) :: st_S_d
       integer(c_size_t) :: st_multiplicity_array_d
+      ! A tensor block differs from an energy block only
+      ! in its alphas, which have K columns: alphas_tensor(1:K, 1:n_sparse).
+      ! Qs, n_sparse, zeta and delta are the existing fields above.
+      real(dp), allocatable :: alphas_tensor(:, :)
+      integer :: n_columns = 0
    end type soap_turbo
 
 ! GAP+descriptor data structure for distance_2b
